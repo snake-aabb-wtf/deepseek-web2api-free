@@ -67,7 +67,7 @@ def test_legacy_keys_import_only_once_and_store_hashes(tmp_path):
         "SELECT name FROM pragma_table_info('api_keys') ORDER BY cid"
     ).fetchall()
     assert [row[0] for row in rows] == [
-        "id", "name", "key_hash", "key_prefix", "created_at"
+        "id", "name", "key_hash", "key_prefix", "key_enc", "enabled", "created_at"
     ]
     db_bytes = b"".join(
         path.read_bytes()
@@ -85,7 +85,7 @@ def test_generated_key_is_verifiable_and_only_returned_at_creation(api_key_store
     assert key.startswith("sk-")
     assert len(key) > 40
     assert record["name"] == "local client"
-    assert set(record) == {"id", "name", "prefix", "created_at"}
+    assert set(record) == {"id", "name", "prefix", "enabled", "created_at"}
     assert record["prefix"] == key[:8]
     assert api_key_store.verify(key)
     assert not api_key_store.verify("sk-invalid")
