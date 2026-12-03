@@ -1,6 +1,7 @@
 import { PageHeader } from '@/components/layout/PageHeader'
 import { ApiKeyManager } from '@/components/settings/ApiKeyManager'
 import { EnvPreview } from '@/components/settings/EnvPreview'
+import { RequestLogSettings } from '@/components/settings/RequestLogSettings'
 import { t, useLanguage } from '@/lib/i18n'
 
 export default function SettingsPage() {
@@ -12,6 +13,7 @@ export default function SettingsPage() {
         description={t('管理客户端 API Key，并查看当前运行时配置')}
       />
       <ApiKeyManager />
+      <RequestLogSettings />
       <EnvPreview />
     </div>
   )
