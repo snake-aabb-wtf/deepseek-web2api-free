@@ -16,6 +16,7 @@ from ip_utils import get_real_client_ip, is_trusted_proxy
 from logger import get_logger
 from stats_history import get_history, start_sampler
 from api_key_store import get_api_key_store
+import request_log
 
 log = get_logger("admin")
 
@@ -323,6 +324,37 @@ async def history(request: Request):
         "interval_secs": h.interval(),
         "points": h.points(),
     }
+
+
+@router.get("/requests")
+async def request_history(request: Request, limit: int = 100, offset: int = 0):
+    """Paginated per-request records for the dashboard 'request list'."""
+    _check_auth(request)
+    rows = request_log.recent(limit, offset)
+    return {"total": request_log.count(), "limit": limit, "offset": max(0, offset), "rows": rows}
+
+
+class RequestLogSettingsRequest(BaseModel):
+    detail: bool | None = None
+    content: bool | None = None
+
+
+@router.get("/request-log-settings")
+async def get_request_log_settings(request: Request):
+    """Runtime switches for request-history detail/content recording."""
+    _check_auth(request)
+    return request_log.settings()
+
+
+@router.post("/request-log-settings")
+async def set_request_log_settings(request: Request, req: RequestLogSettingsRequest):
+    """Update the runtime switches; applied immediately, no restart needed."""
+    _check_auth(request)
+    if req.detail is not None:
+        request_log.set_detail(req.detail)
+    if req.content is not None:
+        request_log.set_content(req.content)
+    return request_log.settings()
 
 
 @router.get("/env")

@@ -17,6 +17,7 @@ from responses_format import (ResponsesRequest, normalize_input, identifier, val
                               output_items, history_output, response_object)
 from responses_stream import ResponseStream
 from responses_observability import RequestTrace
+import request_log
 from execution_observer import phase
 
 
@@ -54,6 +55,8 @@ def create_responses_router(*, store, acquire, authenticate, scope, controls, mo
             try: req = ResponsesRequest.model_validate(await request.json())
             except ValidationError as error: raise validation_error(error) from None
             except ValueError: raise ResponseError('Invalid JSON request', param='input') from None
+            _rl_ctx = {"kind": "responses", "model": req.model, "stream": bool(req.stream),
+                       "ip": (request.client.host if request.client else ""), "route": "/v1/responses"}
             caller, memory = scope(request), store()
             with phase(trace.observe, 'history_replay'):
                 parent = memory.get(caller, req.previous_response_id) if req.previous_response_id else None
@@ -91,6 +94,7 @@ def create_responses_router(*, store, acquire, authenticate, scope, controls, mo
                         memory.put(caller, response, req.previous_response_id, delta + history_output(response['output']),
                                    acquired.acct.id, acquired.credential_fingerprint, acquired.prepared_image_files)
             if not req.stream:
+                request_log.begin(_rl_ctx)
                 try:
                     with phase(trace.observe, 'generation'):
                         result = await thread_step(ChatService.result, acquired, turn, options, names, ready)
@@ -108,6 +112,7 @@ def create_responses_router(*, store, acquire, authenticate, scope, controls, mo
                     acquired.release()
                     trace.finish('cancelled')
             async def events():
+                request_log.begin(_rl_ctx)
                 wire, calls = ResponseStream(req, response_id, model(), prompt, created), []
                 try:
                     for frame in wire.start(): yield frame
