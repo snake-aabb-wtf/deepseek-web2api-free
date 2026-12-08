@@ -239,4 +239,17 @@ export const EN: Record<string, string> = {
 
   // Language switcher
   '语言': 'Language',
+  '每次调用一条 · 点结果查看上下文详情': 'One row per call · click outcome for context details',
+  '请按 Ctrl+C 复制已选中的 Key。': 'Press Ctrl+C to copy the selected key.',
+  '可改名或撤销。只有加密保存且仍有效的 Key 才能再次复制。': 'Rename or revoke keys. Only active keys stored with encryption can be copied again.',
+  '完整 Key 无法再次复制': 'Full key cannot be copied again.',
+  '复制 {name}': 'Copy {name}',
+  '复制完整 Key': 'Copy full key',
+  '编辑名称': 'Rename',
+  'Key 新名称': 'New key name',
+  '已禁用': 'Disabled',
+  'API Key 已禁用': 'API key disabled',
+  'API Key 已启用': 'API key enabled',
+  '操作失败': 'Operation failed',
+  '浏览器不允许自动复制，请检查权限。': 'Browser blocked auto-copy; check clipboard permissions.',
 }

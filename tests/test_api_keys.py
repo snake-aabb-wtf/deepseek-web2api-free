@@ -67,7 +67,7 @@ def test_legacy_keys_import_only_once_and_store_hashes(tmp_path):
         "SELECT name FROM pragma_table_info('api_keys') ORDER BY cid"
     ).fetchall()
     assert [row[0] for row in rows] == [
-        "id", "name", "key_hash", "key_prefix", "created_at"
+        "id", "name", "key_hash", "key_prefix", "key_enc", "enabled", "created_at"
     ]
     db_bytes = b"".join(
         path.read_bytes()
@@ -85,7 +85,7 @@ def test_generated_key_is_verifiable_and_only_returned_at_creation(api_key_store
     assert key.startswith("sk-")
     assert len(key) > 40
     assert record["name"] == "local client"
-    assert set(record) == {"id", "name", "prefix", "created_at"}
+    assert set(record) == {"id", "name", "prefix", "enabled", "can_reveal", "created_at"}
     assert record["prefix"] == key[:8]
     assert api_key_store.verify(key)
     assert not api_key_store.verify("sk-invalid")
@@ -178,3 +178,44 @@ def test_generated_keys_authenticate_v1_and_revocation_takes_effect(server_clien
     assert client.get(
         "/v1/models", headers={"Authorization": f"Bearer {key}"}
     ).status_code == 503
+
+
+def test_admin_copy_availability_matches_existing_key_behavior(admin_client, monkeypatch):
+    from cryptography.fernet import Fernet
+
+    client, store, token = admin_client
+    headers = {"Authorization": f"Bearer {token}"}
+    route = "/admin/api/api-keys"
+
+    monkeypatch.delenv("DEEPSEEK_ENCRYPTION_KEY", raising=False)
+    old = client.post(route, json={"name": "created without encryption"}, headers=headers)
+    assert old.status_code == 200
+    old_body = old.json()
+    old_id = old_body["api_key"]["id"]
+    assert old_body["api_key"]["can_reveal"] is False
+    assert store.verify(old_body["key"])
+    assert client.get(f"{route}/{old_id}/reveal", headers=headers).status_code == 404
+
+    monkeypatch.setenv("DEEPSEEK_ENCRYPTION_KEY", Fernet.generate_key().decode())
+    new = client.post(route, json={"name": "created with encryption"}, headers=headers)
+    assert new.status_code == 200
+    new_body = new.json()
+    new_id = new_body["api_key"]["id"]
+    assert new_body["api_key"]["can_reveal"] is True
+
+    listed = client.get(route, headers=headers)
+    flags = {row["id"]: row["can_reveal"] for row in listed.json()["keys"]}
+    assert flags == {old_id: False, new_id: True}
+    assert old_body["key"] not in listed.text
+    assert new_body["key"] not in listed.text
+    assert client.get(f"{route}/{old_id}/reveal", headers=headers).status_code == 404
+    assert client.get(f"{route}/{new_id}/reveal", headers=headers).json() == {"key": new_body["key"]}
+
+    renamed = client.patch(f"{route}/{new_id}", json={"name": "renamed"}, headers=headers)
+    assert renamed.status_code == 200
+    assert renamed.json()["api_key"]["name"] == "renamed"
+    assert renamed.json()["api_key"]["can_reveal"] is True
+
+    assert client.delete(f"{route}/{new_id}", headers=headers).status_code == 200
+    assert not store.verify(new_body["key"])
+    assert client.get(f"{route}/{new_id}/reveal", headers=headers).status_code == 404
