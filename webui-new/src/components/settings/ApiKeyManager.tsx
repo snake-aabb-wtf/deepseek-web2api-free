@@ -13,6 +13,7 @@ interface ApiKeyRecord {
   name: string
   prefix: string
   enabled?: boolean
+  can_reveal?: boolean
   created_at: number
 }
 
@@ -158,7 +159,7 @@ export function ApiKeyManager() {
               {t('客户端 API Key')}
             </CardTitle>
             <CardDescription>
-              {t('完整 Key 不明文显示；可复制、改名或撤销。服务端加密保存，仅授权面板可取明文。')}
+              {t('可改名或撤销。只有加密保存且仍有效的 Key 才能再次复制。')}
             </CardDescription>
           </div>
           <Badge variant="secondary">{t('{n} 个', { n: keys.length })}</Badge>
@@ -231,10 +232,14 @@ export function ApiKeyManager() {
                     </div>
                   ) : (
                     <div className="flex shrink-0 items-center gap-1">
-                      <Button size="sm" variant="ghost" className="h-8 px-2" onClick={() => void copyExistingKey(key)}
-                        disabled={busyId === key.id} title={t('复制完整 Key')} aria-label={t('复制 {name}', { name: key.name })}>
-                        <Copy className="h-4 w-4" />
-                      </Button>
+                      {key.can_reveal ? (
+                        <Button size="sm" variant="ghost" className="h-8 px-2" onClick={() => void copyExistingKey(key)}
+                          disabled={busyId === key.id} title={t('复制完整 Key')} aria-label={t('复制 {name}', { name: key.name })}>
+                          <Copy className="h-4 w-4" />
+                        </Button>
+                      ) : (
+                        <span className="self-center text-xs text-muted-foreground">{t('完整 Key 无法再次复制')}</span>
+                      )}
                       <Button size="sm" variant="ghost" className="h-8 px-2" onClick={() => { setEditingId(key.id); setEditName(key.name) }}
                         disabled={busyId === key.id} title={t('编辑名称')} aria-label={t('编辑 {name}', { name: key.name })}>
                         <Pencil className="h-4 w-4" />

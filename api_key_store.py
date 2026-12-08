@@ -41,6 +41,11 @@ def _legacy_keys_from_env() -> list[str]:
     return keys
 
 
+_PUBLIC_KEY_COLUMNS = (
+    "id, name, key_prefix, enabled, created_at, key_enc <> '' AS has_ciphertext"
+)
+
+
 class ApiKeyStore:
     """SQLite-backed API key metadata and hash store."""
 
@@ -154,7 +159,8 @@ class ApiKeyStore:
             "id": row["id"],
             "name": row["name"],
             "prefix": row["key_prefix"],
-            "enabled": bool(row["enabled"]) if "enabled" in row.keys() else True,
+            "enabled": bool(row["enabled"]),
+            "can_reveal": bool(row["enabled"] and row["has_ciphertext"] and crypto_enabled()),
             "created_at": row["created_at"],
         }
 
@@ -162,7 +168,7 @@ class ApiKeyStore:
         conn = self._connect()
         try:
             rows = conn.execute(
-                "SELECT id, name, key_prefix, enabled, created_at FROM api_keys "
+                f"SELECT {_PUBLIC_KEY_COLUMNS} FROM api_keys "
                 "ORDER BY created_at DESC, id DESC"
             ).fetchall()
             return [self._public_record(row) for row in rows]
@@ -218,7 +224,7 @@ class ApiKeyStore:
             )
             conn.commit()
             row = conn.execute(
-                "SELECT id, name, key_prefix, enabled, created_at FROM api_keys WHERE key_hash = ?",
+                f"SELECT {_PUBLIC_KEY_COLUMNS} FROM api_keys WHERE key_hash = ?",
                 (self._key_hash(key),),
             ).fetchone()
             return {"key": key, "api_key": self._public_record(row)}
@@ -256,7 +262,7 @@ class ApiKeyStore:
                 return None
             conn.commit()
             row = conn.execute(
-                "SELECT id, name, key_prefix, enabled, created_at FROM api_keys WHERE id = ?",
+                f"SELECT {_PUBLIC_KEY_COLUMNS} FROM api_keys WHERE id = ?",
                 (key_id,),
             ).fetchone()
             return self._public_record(row)
