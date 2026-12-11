@@ -70,6 +70,8 @@ from rate_limiter import RateLimiter
 from ip_utils import get_real_client_ip, is_trusted_proxy
 from model_router import ModelRouter
 from session_cache import SessionCache, ChatSession, delta_prompt
+from session_registry import REGISTRY
+from runtime_settings import auto_delete_upstream_sessions
 from api_key_store import get_api_key_store
 
 load_dotenv()
@@ -141,6 +143,51 @@ ALLOW_CREDENTIALS = bool(ALLOWED_ORIGINS) and os.environ.get("ALLOW_CORS_CREDENT
 RATE_LIMITER = RateLimiter()
 MODEL_ROUTER = ModelRouter(models=DEFAULT_MODEL_NAMES)
 SESSION_CACHE = SessionCache()
+
+
+def _delete_owned_sessions(account_id: str, session_ids: list[str]) -> None:
+    """Delete recorded upstream chats for one account. Never raises."""
+    if not session_ids:
+        return
+    try:
+        acct = get_pool().get_account(account_id)
+    except Exception:
+        log.warning("upstream_session_delete_failed", extra={"error": "lookup", "count": len(session_ids)})
+        return
+    if acct is None:
+        REGISTRY.forget(session_ids)
+        return
+    deleter = getattr(acct.adapter, "delete_chat_sessions", None)
+    if not callable(deleter):
+        return
+    try:
+        deleter(session_ids, account_id=account_id)
+    except Exception:
+        log.warning(
+            "upstream_session_delete_failed",
+            extra={"error": "deleter", "count": len(session_ids)},
+        )
+
+
+def _on_cached_session_removed(sess: ChatSession) -> None:
+    """Delete an upstream chat after multi-turn cache no longer references it.
+
+    A request that still holds the session is left alone; its ``release``
+    deletes the chat once the turn has finished and the cache no longer
+    keeps it.
+    """
+    session_id = sess.chat_session_id
+    if not session_id or not sess.account_id:
+        return
+    if REGISTRY.in_use(session_id):
+        return
+    if not auto_delete_upstream_sessions():
+        REGISTRY.forget([session_id])
+        return
+    _delete_owned_sessions(sess.account_id, [session_id])
+
+
+SESSION_CACHE.set_on_remove(_on_cached_session_removed)
 
 
 def _legacy_mode_thinking() -> bool | None:
@@ -455,6 +502,8 @@ class AcquiredAccount:
         self._released = False
         self._pending_image_files: dict[str, str] | None = None
         self._seed_image_files: dict[str, str] = {}
+        self._created_session_ids: list[str] = []
+        self._in_use_ids: set[str] = set()
         credential_material = str(getattr(acct, 'token', '')) + '\0' + str(getattr(acct, 'cookies', ''))
         self._credential_fingerprint = hashlib.sha256(credential_material.encode()).hexdigest()
         # If we have a cache key, try to reuse the existing session first.
@@ -467,14 +516,85 @@ class AcquiredAccount:
                     and (cached.credential_fingerprint == self._credential_fingerprint
                          or (not cached.credential_fingerprint and not cached.image_files))):
                 self._cached_session = cached
+        self._initial_cached_id = (
+            self._cached_session.chat_session_id if self._cached_session else None
+        )
+        if self._initial_cached_id:
+            # Hold the cached chat until release so a TTL sweep cannot delete
+            # it while this turn is still using it.
+            self._mark_in_use(self._initial_cached_id)
+        setter = getattr(self.adapter, "set_session_created_callback", None)
+        if callable(setter):
+            setter(self._remember_created)
+
+    def _mark_in_use(self, session_id: str) -> None:
+        if not session_id or session_id in self._in_use_ids:
+            return
+        self._in_use_ids.add(session_id)
+        REGISTRY.mark_in_use(session_id)
+
+    def _remember_created(self, session_id: str) -> None:
+        if not isinstance(session_id, str) or not session_id:
+            return
+        if session_id not in self._created_session_ids:
+            self._created_session_ids.append(session_id)
+        account_id = getattr(self.acct, "id", "") or ""
+        if account_id:
+            REGISTRY.record(account_id, session_id)
+        self._mark_in_use(session_id)
+
+    def _retained_session_id(self) -> str | None:
+        """Upstream session this conversation still needs after the turn.
+
+        An explicit conversation id keeps one cached session so the next turn
+        can continue it. Responses and stateless calls have no cache key, so
+        nothing is retained.
+        """
+        if not self._cache_key:
+            return None
+        cached = SESSION_CACHE.get(self._cache_key)
+        if cached is None or cached.account_id != self.acct.id:
+            return None
+        return cached.chat_session_id or None
+
+    def _sessions_pending_delete(self) -> list[str]:
+        retained = self._retained_session_id()
+        pending: list[str] = []
+        for session_id in self._created_session_ids:
+            if session_id and session_id != retained and session_id not in pending:
+                pending.append(session_id)
+        initial = self._initial_cached_id
+        if initial and initial != retained and initial not in pending:
+            account_id = getattr(self.acct, "id", "") or ""
+            local_ids = getattr(self.adapter, "_created_ids", ())
+            if (account_id and REGISTRY.owner(initial) == account_id) or initial in local_ids:
+                pending.append(initial)
+        return pending
+
+    def _finish_upstream_sessions(self) -> None:
+        pending = self._sessions_pending_delete()
+        if not pending:
+            return
+        if not auto_delete_upstream_sessions():
+            REGISTRY.forget(pending)
+            forget = getattr(self.adapter, "forget_created_sessions", None)
+            if callable(forget):
+                forget(pending)
+            return
+        deleter = getattr(self.adapter, "delete_chat_sessions", None)
+        if not callable(deleter):
+            return
+        deleter(pending, account_id=getattr(self.acct, "id", None))
 
     def create_session(self) -> str:
         # Reuse the cached session if we have one — multi-turn support.
         if self._cached_session is not None:
             self._session_id = self._cached_session.chat_session_id
             self._parent_message_id = self._cached_session.parent_message_id
+            self._mark_in_use(self._session_id)
             return self._session_id
         ds_id = self.adapter.create_session()
+        self._remember_created(ds_id)
         self._session_id = ds_id
         if self._cache_key:
             sess = ChatSession(chat_session_id=ds_id, account_id=self.acct.id,
@@ -608,6 +728,25 @@ class AcquiredAccount:
         if self._released:
             return
         self._released = True
+        # The client response is already produced (non-stream body is built
+        # from captured text; stream chunks were yielded). Cleanup must not
+        # change that outcome, including when the client has disconnected.
+        try:
+            self._finish_upstream_sessions()
+        except Exception:
+            log.warning(
+                "upstream_session_delete_failed",
+                extra={"error": "release", "count": len(self._created_session_ids)},
+            )
+        setter = getattr(self.adapter, "set_session_created_callback", None)
+        if callable(setter):
+            try:
+                setter(None)
+            except Exception:
+                pass
+        for session_id in list(self._in_use_ids):
+            REGISTRY.unmark_in_use(session_id)
+        self._in_use_ids.clear()
         pool.release(self.acct)
         _UPSTREAM_LIMITER.release()
 

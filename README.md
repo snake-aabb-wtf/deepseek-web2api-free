@@ -163,7 +163,8 @@ WebUI 其他功能包括：
 
 - **概览** — 实时请求统计（总量/成功/失败/延迟/运行时长）+ 账号池状态一览
 - **Playground** — 在线测试对话（单个模型 + 「思考模式」/「联网搜索」两个开关，支持推理过程可视化）
-- **设置** — 只读查看当前生效的运行时配置
+- **请求列表** — 每次 API 调用一条记录，可在设置里打开详细元数据和正文
+- **设置** — 管理客户端 API Key、请求记录、自动删除上游聊天，并查看当前运行时配置
 
 ---
 
@@ -529,6 +530,8 @@ DeepSeek Chat 协议本身支持 `parent_message_id` 串接同 `chat_session_id`
 
 聊天补全和 Anthropic 的会话缓存默认 TTL 为 1800 秒（`SESSION_CACHE_TTL`），过期后自动开始新会话。设置 `SESSION_CACHE_TTL=0` 只禁用这两种接口的会话缓存复用；客户端仍可重发完整历史来重建上下文。Responses 的 `previous_response_id` 使用独立的有界内存状态，不受此设置控制。
 
+**自动删除上游聊天**默认开启。每个 API 请求在上游调用结束之后删除本请求自己创建并记录的网页会话，包括流式输出完成、客户端断开和上游报错；删除失败只记一条不含凭证的日志，不改变已经返回给客户端的结果。带显式会话标识且仍留在缓存里的会话会保留到缓存过期、失效，或被本轮重试换成新会话；被换下的旧会话和重试丢弃的会话在该轮结束后删除。Responses 每次新建上游会话，请求结束后删除，多轮上下文留在本地快照。健康检查创建的空会话会立刻删除。网页端由用户自己发起、且本进程没有记录的聊天不会被删除。WebUI「设置」页的开关写入 `data/runtime_settings.json` 后立即生效，并覆盖环境变量 `AUTO_DELETE_UPSTREAM_SESSIONS`（未设置文件和变量时为开启）。
+
 ```bash
 # OpenAI 多轮示例（带 X-Conversation-Id 头）
 curl http://localhost:8080/v1/chat/completions \
@@ -884,6 +887,7 @@ DeepSeek 的 Token 有效期不明确。认证失败可能是 HTTP 401/403，也
 | `CLIENT_RPM_PER_KEY` | `60` | 每 API key 每分钟请求数 |
 | `CLIENT_RPM_PER_IP` | `120` | 每 IP 每分钟请求数 |
 | `SESSION_CACHE_TTL` | `1800` | 聊天补全/Anthropic 会话缓存 TTL（秒），0 = 禁用缓存复用 |
+| `AUTO_DELETE_UPSTREAM_SESSIONS` | 开启（未设置） | 请求结束后删除本代理创建的上游会话。WebUI 开关写入 `data/runtime_settings.json` 后覆盖此变量 |
 | `SESSION_CACHE_MAX` | `10000` | 聊天补全/Anthropic 会话缓存的最大条目数 |
 | `DEEPSEEK_MAX_CONCURRENCY` | `2` | 所有账号共享的上游请求并发上限 |
 | `DEEPSEEK_RATE_LIMIT_RETRY_DELAYS` | `5,15` | 上游限流后的重试等待秒数，逗号分隔 |

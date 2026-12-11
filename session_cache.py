@@ -118,12 +118,31 @@ class ChatSession:
 class SessionCache:
     """Thread-safe LRU+TTL cache of ChatSession objects keyed by conversation."""
 
-    def __init__(self, ttl: int | None = None, max_size: int | None = None):
+    def __init__(self, ttl: int | None = None, max_size: int | None = None, on_remove=None):
         self._ttl = ttl if ttl is not None else SESSION_CACHE_TTL
         self._max_size = max_size if max_size is not None else SESSION_CACHE_MAX
         self._lock = threading.Lock()
         self._data: OrderedDict[str, tuple[float, ChatSession]] = OrderedDict()
         self._last_sweep = 0.0
+        # Called outside the lock when an entry leaves the cache. Used to
+        # delete the upstream chat once multi-turn reuse no longer needs it.
+        self._on_remove = on_remove
+
+    def set_on_remove(self, callback) -> None:
+        self._on_remove = callback
+
+    def _emit_removed(self, sessions: list[ChatSession]) -> None:
+        callback = self._on_remove
+        if callback is None:
+            return
+        for sess in sessions:
+            try:
+                callback(sess)
+            except Exception as exc:
+                log.warning(
+                    "session_cache_remove_callback_failed",
+                    extra={"error": type(exc).__name__},
+                )
 
     @staticmethod
     def derive_conversation_id(user_id: str | None, metadata: dict | None) -> str | None:
@@ -153,6 +172,7 @@ class SessionCache:
         if not self._ttl or not key:
             return None
         now = time.time()
+        removed: ChatSession | None = None
         with self._lock:
             entry = self._data.get(key)
             if entry is None:
@@ -160,37 +180,57 @@ class SessionCache:
             expires_at, sess = entry
             if expires_at <= now:
                 del self._data[key]
-                return None
-            # LRU: move to end
-            self._data.move_to_end(key)
-            return sess
+                removed = sess
+            else:
+                # LRU: move to end
+                self._data.move_to_end(key)
+                return sess
+        if removed is not None:
+            self._emit_removed([removed])
+        return None
 
     def put(self, key: str, session: ChatSession) -> None:
         if not self._ttl or not key:
             return
         expires_at = time.time() + self._ttl
+        evicted: list[ChatSession] = []
         with self._lock:
+            previous = self._data.get(key)
+            if previous is not None:
+                old = previous[1]
+                if old is not session and old.chat_session_id != session.chat_session_id:
+                    evicted.append(old)
             self._data[key] = (expires_at, session)
             self._data.move_to_end(key)
             while len(self._data) > self._max_size:
-                self._data.popitem(last=False)
+                _, (_, dropped) = self._data.popitem(last=False)
+                evicted.append(dropped)
+        self._emit_removed(evicted)
         self._maybe_sweep()
 
     def invalidate(self, key: str) -> None:
+        removed: ChatSession | None = None
         with self._lock:
-            self._data.pop(key, None)
+            entry = self._data.pop(key, None)
+            if entry is not None:
+                removed = entry[1]
+        if removed is not None:
+            self._emit_removed([removed])
 
     def _maybe_sweep(self) -> None:
         now = time.time()
         if now - self._last_sweep < SWEEP_INTERVAL:
             return
         self._last_sweep = now
+        expired: list[ChatSession] = []
         with self._lock:
-            expired = [k for k, (exp, _) in self._data.items() if exp <= now]
-            for k in expired:
-                del self._data[k]
+            expired_keys = [k for k, (exp, _) in self._data.items() if exp <= now]
+            for key in expired_keys:
+                _, sess = self._data.pop(key)
+                expired.append(sess)
         if expired:
             log.debug("session_cache_swept", extra={"evicted": len(expired)})
+            self._emit_removed(expired)
 
     def stats(self) -> dict:
         with self._lock:

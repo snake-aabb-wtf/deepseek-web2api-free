@@ -164,7 +164,8 @@ Other WebUI features include:
 
 - **Overview** — live request statistics (total/success/failure/latency/uptime) + account pool status overview.
 - **Playground** — online test chat (thinking/search toggles, supports reasoning process visualization).
-- **Settings** — read-only view of the currently effective runtime configuration.
+- **Request list** — one row per API call; detailed metadata and message bodies can be turned on in Settings.
+- **Settings** — manage client API keys, request history, auto-delete upstream chats, and view the current runtime configuration.
 ---
 
 ## Non-interactive Account Pool Configuration (for proxies / automation)
@@ -528,6 +529,8 @@ The DeepSeek Chat protocol itself supports chaining messages within the same `ch
 
 The chat completions and Anthropic session cache TTL defaults to 1800 seconds (`SESSION_CACHE_TTL`); a new session starts after expiry. `SESSION_CACHE_TTL=0` disables session-cache reuse for those endpoints; clients can still resend complete history. Responses `previous_response_id` uses separate bounded in-memory state and is unaffected by this setting.
 
+**Auto-delete upstream chats** is on by default. After each API request finishes — including a completed stream, a client disconnect, and an upstream error — the proxy deletes the web chats that request itself created and recorded. A delete failure is logged without credentials and does not change the response already returned to the client. A session kept for an explicit conversation id stays until the cache entry expires, is invalidated, or this turn replaces it; the replaced id and any retry session that was discarded are deleted when that turn ends. Responses creates a fresh upstream session every request and deletes it when the request ends; multi-turn context stays in the local snapshot. Health-check probes are deleted immediately. Chats the user starts on the website, which this process did not record, are left in place. The Settings switch writes `data/runtime_settings.json`, applies immediately, and overrides `AUTO_DELETE_UPSTREAM_SESSIONS` (on when both the file and the variable are unset).
+
 ```bash
 # OpenAI multi-turn example (with X-Conversation-Id header)
 curl http://localhost:8080/v1/chat/completions \
@@ -883,6 +886,7 @@ Client API keys are managed in WebUI > Settings, and only hashes are stored in S
 | `CLIENT_RPM_PER_KEY` | `60` | requests per minute per API key |
 | `CLIENT_RPM_PER_IP` | `120` | requests per minute per IP |
 | `SESSION_CACHE_TTL` | `1800` | chat completions/Anthropic session cache TTL (seconds), 0 = disable cache reuse |
+| `AUTO_DELETE_UPSTREAM_SESSIONS` | on (unset) | delete upstream chats this proxy created, after the request ends. The WebUI switch writes `data/runtime_settings.json` and then overrides this variable |
 | `SESSION_CACHE_MAX` | `10000` | maximum chat completions/Anthropic session-cache entries |
 | `DEEPSEEK_MAX_CONCURRENCY` | `2` | upstream request concurrency limit shared across accounts |
 | `DEEPSEEK_RATE_LIMIT_RETRY_DELAYS` | `5,15` | comma-separated backoff delays in seconds after upstream rate limiting |
