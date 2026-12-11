@@ -25,6 +25,12 @@ function mockBackend() {
           api_key: { id: 'k1', name: 'test client', prefix: 'sk-test', created_at: 1_700_000_000 },
         })
       }
+      if (url.endsWith('/admin/api/runtime-settings') && method === 'PUT') {
+        return json(JSON.parse(String(init?.body ?? '{}')))
+      }
+      if (url.endsWith('/admin/api/runtime-settings')) {
+        return json({ auto_delete_upstream_sessions: true })
+      }
       if (url.endsWith('/admin/api/api-keys')) return json({ keys: [] })
       if (url.endsWith('/v1/models')) {
         return json({ object: 'list', data: [{ id: 'deepseek-chat', object: 'model' }] })

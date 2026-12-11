@@ -18,6 +18,8 @@ from typing import Optional
 
 from dotenv import load_dotenv
 from adapter import DeepSeekAdapter
+from runtime_settings import auto_delete_upstream_sessions
+from session_registry import REGISTRY
 from crypto import (
     is_enabled as crypto_is_enabled,
     encrypt_account_dict,
@@ -329,6 +331,16 @@ class AccountPool:
         with self._lock:
             return len(self._accounts)
 
+    def get_account(self, account_id: str) -> Optional[Account]:
+        """Return one account without changing its idle/busy state."""
+        if not account_id:
+            return None
+        with self._lock:
+            for acct in self._accounts:
+                if acct.id == account_id:
+                    return acct
+        return None
+
     # ── Selection ──────────────────────────────────────────────
 
     def acquire(self) -> Optional[Account]:
@@ -421,10 +433,22 @@ class AccountPool:
     # ── Health check / relogin ─────────────────────────────────
 
     def check_health(self, acct: Account) -> bool:
-        """Test if account credentials are valid by creating a session."""
+        """Test if account credentials are valid by creating a session.
+
+        The probe creates an empty upstream chat. When auto-delete is on,
+        that chat is removed immediately. It is not one of the user's web chats.
+        """
         try:
-            adapter = DeepSeekAdapter(token=acct.token, cookies=acct.cookies)
-            adapter.create_session()
+            adapter = DeepSeekAdapter(
+                token=acct.token, cookies=acct.cookies, proxy=acct.proxy or None,
+            )
+            session_id = adapter.create_session()
+            REGISTRY.record(acct.id, session_id)
+            if auto_delete_upstream_sessions():
+                adapter.delete_chat_sessions([session_id], account_id=acct.id)
+            else:
+                REGISTRY.forget([session_id])
+                adapter.forget_created_sessions([session_id])
             return True
         except Exception as e:
             with self._lock:

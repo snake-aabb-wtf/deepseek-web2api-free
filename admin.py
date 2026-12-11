@@ -16,6 +16,7 @@ from ip_utils import get_real_client_ip, is_trusted_proxy
 from logger import get_logger
 from stats_history import get_history, start_sampler
 from api_key_store import get_api_key_store
+from runtime_settings import get_settings, update_settings
 
 log = get_logger("admin")
 
@@ -214,6 +215,10 @@ class ApiKeyCreateRequest(BaseModel):
     name: str
 
 
+class RuntimeSettingsUpdate(BaseModel):
+    auto_delete_upstream_sessions: bool
+
+
 # ── Router ────────────────────────────────────────────────────
 
 router = APIRouter(prefix="/admin/api")
@@ -354,6 +359,22 @@ async def history(request: Request):
         "points": h.points(),
     }
 
+
+
+@router.get("/runtime-settings")
+async def runtime_settings(request: Request):
+    """Effective runtime switches the WebUI can edit."""
+    _check_auth(request)
+    return get_settings()
+
+
+@router.put("/runtime-settings")
+async def put_runtime_settings(req: RuntimeSettingsUpdate, request: Request):
+    """Persist a runtime switch. Takes effect on the next cleanup, no restart."""
+    _check_auth(request)
+    return update_settings(
+        auto_delete_upstream_sessions=req.auto_delete_upstream_sessions,
+    )
 
 
 @router.get("/env")

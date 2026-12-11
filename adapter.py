@@ -30,6 +30,8 @@ except ImportError as e:
 
 from logger import get_logger
 from prompt_compressor import compress_prompt, utf16_len, DEFAULT_LIMIT
+from runtime_settings import auto_delete_upstream_sessions
+from session_registry import REGISTRY
 
 load_dotenv()
 log = get_logger("adapter")
@@ -310,6 +312,10 @@ class DeepSeekAdapter:
                     )
 
         self._msg_counters: dict[str, int] = {}
+        # Session ids this adapter instance created. Delete refuses anything else.
+        self._created_ids: set[str] = set()
+        self._created_lock = threading.Lock()
+        self._session_created_callback = None
         # Header set captured from a live browser fetch().
         # Names use the same casing the real browser sends.
         self._base_headers = {
@@ -339,6 +345,19 @@ class DeepSeekAdapter:
         }
         from deepseek_files import DeepSeekFilesClient
         self.files = DeepSeekFilesClient(self._client, self._pow_headers, self._base_headers)
+
+    def set_session_created_callback(self, callback) -> None:
+        """Notify the current request when this adapter creates a session.
+
+        Retries inside ``chat`` / ``chat_stream`` call ``create_session``
+        directly. The request uses the callback to record those ids.
+        """
+        self._session_created_callback = callback
+
+    def forget_created_sessions(self, session_ids) -> None:
+        with self._created_lock:
+            for session_id in session_ids:
+                self._created_ids.discard(session_id)
 
     @staticmethod
     def _normalize_token(token: str) -> str:
@@ -448,8 +467,141 @@ class DeepSeekAdapter:
         biz = data["data"]["biz_data"]
         # Handle both formats: direct id vs nested chat_session.id
         if "id" in biz:
-            return biz["id"]
-        return biz["chat_session"]["id"]
+            session_id = biz["id"]
+        else:
+            session_id = biz["chat_session"]["id"]
+        if not isinstance(session_id, str) or not session_id:
+            raise RuntimeError("Session creation failed: missing id")
+        with self._created_lock:
+            self._created_ids.add(session_id)
+        callback = self._session_created_callback
+        if callback is not None:
+            try:
+                callback(session_id)
+            except Exception as exc:
+                log.warning(
+                    "session_created_callback_failed",
+                    extra={"error": type(exc).__name__},
+                )
+        return session_id
+
+    def _cookie_header(self) -> str:
+        """Cookie header for a one-off client, including jar refreshes."""
+        parts: list[str] = []
+        seen: set[str] = set()
+        try:
+            jar = getattr(self._client.cookies, "jar", None)
+            if jar is not None:
+                for cookie in jar:
+                    name = getattr(cookie, "name", "") or ""
+                    if name and name not in seen:
+                        parts.append(f"{name}={getattr(cookie, 'value', '')}")
+                        seen.add(name)
+        except Exception:
+            pass
+        if self.cookies:
+            for part in self.cookies.split(";"):
+                part = part.strip()
+                if not part or "=" not in part:
+                    continue
+                name = part.split("=", 1)[0].strip()
+                if name not in seen:
+                    parts.append(part)
+                    seen.add(name)
+        return "; ".join(parts)
+
+    def _deletable_session_ids(self, session_ids, account_id: str | None) -> list[str]:
+        allowed: list[str] = []
+        seen: set[str] = set()
+        with self._created_lock:
+            local = set(self._created_ids)
+        for session_id in session_ids:
+            if not isinstance(session_id, str):
+                continue
+            session_id = session_id.strip()
+            if not session_id or session_id in seen:
+                continue
+            if session_id in local:
+                allowed.append(session_id)
+                seen.add(session_id)
+                continue
+            owner = REGISTRY.owner(session_id)
+            if owner and account_id and owner == account_id:
+                allowed.append(session_id)
+                seen.add(session_id)
+        return allowed
+
+    @staticmethod
+    def _safe_delete_error(exc: Exception) -> str:
+        if isinstance(exc, RuntimeError):
+            message = str(exc)
+            if message in {"invalid_json", "rejected"} or (
+                message.startswith("http_") and message[5:].isdigit()
+            ):
+                return message
+        return type(exc).__name__
+
+    def delete_chat_sessions(self, session_ids, *, account_id: str | None = None) -> None:
+        """Delete upstream chats this process created.
+
+        The browser delete is ``POST /api/v0/chat_session/delete`` with
+        ``{"chat_session_ids": [...]}`` and no PoW header. Failures are logged
+        and swallowed so a cleanup error cannot replace an API response.
+        Ids that this process did not record are ignored.
+        """
+        if not auto_delete_upstream_sessions():
+            return
+        allowed = self._deletable_session_ids(session_ids, account_id)
+        if not allowed:
+            return
+        try:
+            self._post_delete(allowed)
+        except Exception as exc:
+            log.warning(
+                "upstream_session_delete_failed",
+                extra={"count": len(allowed), "error": self._safe_delete_error(exc)},
+            )
+            return
+        self.forget_created_sessions(allowed)
+        REGISTRY.forget(allowed)
+        log.debug("upstream_session_deleted", extra={"count": len(allowed)})
+
+    def _post_delete(self, session_ids: list[str]) -> None:
+        headers = dict(self._base_headers)
+        cookie = self._cookie_header()
+        if cookie:
+            headers["Cookie"] = cookie
+        # A fresh client avoids the account session left mid-stream.
+        client = cffi_requests.Session(
+            impersonate=self.impersonate,
+            timeout=15,
+            proxies={"all": self.proxy} if self.proxy else None,
+        )
+        try:
+            resp = client.post(
+                f"{BASE_URL}/api/v0/chat_session/delete",
+                json={"chat_session_ids": session_ids},
+                headers=headers,
+            )
+            status = getattr(resp, "status_code", 0) or 0
+            if status >= 400:
+                raise RuntimeError(f"http_{status}")
+            try:
+                data = resp.json()
+            except Exception as exc:
+                raise RuntimeError("invalid_json") from exc
+            if not isinstance(data, dict) or data.get("code") != 0:
+                raise RuntimeError("rejected")
+            biz = data.get("data")
+            if isinstance(biz, dict) and biz.get("biz_code") not in (0, None):
+                raise RuntimeError("rejected")
+        finally:
+            close = getattr(client, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
 
     def _parse_sse(self, text: str):
         """Parse SSE text into a list of events"""

@@ -24,6 +24,7 @@ export const EN: Record<string, string> = {
   'Token 和 Cookies 不能为空': 'Token and Cookies cannot be empty',
   '账号添加成功': 'Account added',
   '保存失败': 'Save failed',
+  '已保存': 'Saved',
   '标识（邮箱 / 备注）': 'Identifier (email / note)',
   '例如 user@example.com': 'e.g. user@example.com',
   '留空则不修改 Token': 'Leave empty to keep the current Token',
@@ -190,7 +191,15 @@ export const EN: Record<string, string> = {
   '名称': 'Name',
   '值': 'Value',
   '空': 'empty',
-  '管理客户端 API Key，并查看当前运行时配置': 'Manage client API keys and view the current runtime config',
+  '管理客户端 API Key、上游会话清理，并查看当前运行时配置':
+    'Manage client API keys, upstream chat cleanup, and view the current runtime config',
+  '上游会话': 'Upstream chats',
+  '请求结束后删除本代理新建的 DeepSeek 网页会话，避免占满账号里的聊天列表。带会话标识且仍在缓存中的多轮对话会保留，直到缓存过期。网页端自己发起的聊天不会被删除。默认开启。':
+    'After each API request, delete the DeepSeek web chats this proxy created so they do not fill the account. A multi-turn chat with a conversation id stays until its cache entry expires. Chats you start on the website are left in place. On by default.',
+  '自动删除 API 创建的聊天': 'Auto-delete chats created by API requests',
+  '保存到 data/runtime_settings.json，修改后立即生效，无需重启。':
+    'Saved to data/runtime_settings.json and applied immediately, without a restart.',
+  '加载设置失败': 'Failed to load settings',
 
   // Dashboard
   '平均延迟': 'Avg latency',
