@@ -164,7 +164,8 @@ Other WebUI features include:
 
 - **Overview** — live request statistics (total/success/failure/latency/uptime) + account pool status overview.
 - **Playground** — online test chat (thinking/search toggles, supports reasoning process visualization).
-- **Settings** — manage client API keys, auto-delete upstream chats, and view the current runtime configuration.
+- **Request list** — one row per API call; detailed metadata and message bodies can be turned on in Settings.
+- **Settings** — manage client API keys, request history, auto-delete upstream chats, and view the current runtime configuration.
 ---
 
 ## Non-interactive Account Pool Configuration (for proxies / automation)

@@ -31,6 +31,9 @@ function mockBackend() {
       if (url.endsWith('/admin/api/runtime-settings')) {
         return json({ auto_delete_upstream_sessions: true })
       }
+      if (url.endsWith('/admin/api/request-log-settings')) {
+        return json({ detail: false, content: false })
+      }
       if (url.endsWith('/admin/api/api-keys')) return json({ keys: [] })
       if (url.endsWith('/v1/models')) {
         return json({ object: 'list', data: [{ id: 'deepseek-chat', object: 'model' }] })
