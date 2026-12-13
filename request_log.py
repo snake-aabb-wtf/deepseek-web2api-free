@@ -26,9 +26,10 @@ MAX_ROWS = 500
 #: metadata (model, latency, outcome, tokens, account) is recorded unless
 #: the operator opts in via REQUEST_LOG_CONTENT=1.
 RECORD_CONTENT = os.environ.get("REQUEST_LOG_CONTENT", "").strip().lower() in ("1", "true", "yes", "on")
-#: Whether to persist detailed metadata (client IP, account, tokens, request
-#: kind/route, message count). Off by default: only model / latency / outcome
-#: (plus a timestamp and, on failure, an error message) are recorded.
+#: Whether to persist detailed metadata (client IP, tokens, request kind/route,
+#: message count). Off by default: only model / latency / outcome and the
+#: handling account (plus a timestamp and, on failure, an error message) are
+#: recorded. Account email and id stay even when this switch is off.
 RECORD_DETAIL = os.environ.get("REQUEST_LOG_DETAIL", "").strip().lower() in ("1", "true", "yes", "on")
 #: Cap on the on-disk jsonl size (in lines). The file is rewritten to keep
 #: only the newest MAX_FILE_LINES rows once it grows past the cap.
@@ -158,11 +159,11 @@ def finish(success: bool = True, prompt_tokens: int = 0,
     if content is not None and _content_enabled:
         row["content"] = content
     row.update(extra)
-    # Default: keep only model / latency / outcome (+timestamp, +error).
-    # Detailed metadata and message/reply bodies are opt-in.
+    # Default: keep model / latency / outcome / handling account (+timestamp, +error).
+    # Other metadata and message/reply bodies stay opt-in.
     if not _detail_enabled:
         for _k in ("ip", "n_msgs", "route", "kind", "stream",
-                   "prompt_tokens", "completion_tokens", "account", "account_id"):
+                   "prompt_tokens", "completion_tokens"):
             row.pop(_k, None)
     if not _content_enabled:
         row.pop("messages", None)

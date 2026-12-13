@@ -43,7 +43,6 @@ export default function RequestsPage() {
   const rows = requests.data?.rows ?? []
   const hasKind = detailOn || rows.some((r) => Boolean(r.kind))
   const hasIp = detailOn || rows.some((r) => Boolean(r.ip))
-  const hasAccount = detailOn || rows.some((r) => Boolean(r.account))
   const hasTokens = detailOn || rows.some((r) => Boolean(r.prompt_tokens || r.completion_tokens))
 
   return (
@@ -93,7 +92,7 @@ export default function RequestsPage() {
                     {hasKind && <th className="px-2 py-1.5 text-left font-medium whitespace-nowrap">{t('类型')}</th>}
                     <th className="px-2 py-1.5 text-left font-medium whitespace-nowrap">{t('模型')}</th>
                     {hasIp && <th className="px-2 py-1.5 text-left font-medium whitespace-nowrap">{t('来源 IP')}</th>}
-                    {hasAccount && <th className="px-2 py-1.5 text-left font-medium whitespace-nowrap">{t('处理账号')}</th>}
+                    <th className="px-2 py-1.5 text-left font-medium whitespace-nowrap">{t('处理账号')}</th>
                     <th className="px-2 py-1.5 text-right font-medium whitespace-nowrap">{t('耗时')}</th>
                     {hasTokens && <th className="px-2 py-1.5 text-right font-medium whitespace-nowrap">{t('输入/输出')}</th>}
                     <th className="px-2 py-1.5 text-left font-medium whitespace-nowrap">{t('结果')}</th>
@@ -106,7 +105,7 @@ export default function RequestsPage() {
                       {hasKind && <td className="px-2 py-1.5 whitespace-nowrap">{r.kind}{r.stream ? ' · stream' : ''}</td>}
                       <td className="px-2 py-1.5 whitespace-nowrap">{r.model}</td>
                       {hasIp && <td className="px-2 py-1.5 whitespace-nowrap">{r.ip}</td>}
-                      {hasAccount && <td className="px-2 py-1.5 whitespace-nowrap" title={r.account_id || ''}>{r.account || '—'}</td>}
+                      <td className="px-2 py-1.5 whitespace-nowrap" title={r.account_id || ''}>{r.account || r.account_id || '—'}</td>
                       <td className="px-2 py-1.5 text-right whitespace-nowrap tabular-nums">{formatLatency(r.elapsed_ms)}</td>
                       {hasTokens && <td className="px-2 py-1.5 text-right whitespace-nowrap tabular-nums">{formatNumber(r.prompt_tokens)}/{formatNumber(r.completion_tokens)}</td>}
                       <td className="px-2 py-1.5 whitespace-nowrap">

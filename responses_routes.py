@@ -95,6 +95,7 @@ def create_responses_router(*, store, acquire, authenticate, scope, controls, mo
                                    acquired.acct.id, acquired.credential_fingerprint, acquired.prepared_image_files)
             if not req.stream:
                 request_log.begin(_rl_ctx)
+                request_log.set_account(getattr(acquired.acct, "email", ""), getattr(acquired.acct, "id", ""))
                 try:
                     with phase(trace.observe, 'generation'):
                         result = await thread_step(ChatService.result, acquired, turn, options, names, ready)
@@ -113,6 +114,7 @@ def create_responses_router(*, store, acquire, authenticate, scope, controls, mo
                     trace.finish('cancelled')
             async def events():
                 request_log.begin(_rl_ctx)
+                request_log.set_account(getattr(acquired.acct, "email", ""), getattr(acquired.acct, "id", ""))
                 wire, calls = ResponseStream(req, response_id, model(), prompt, created), []
                 try:
                     for frame in wire.start(): yield frame

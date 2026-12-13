@@ -45,7 +45,7 @@ export function RequestLogSettings() {
       <CardHeader className="pb-2">
         <CardTitle className="text-base">{t('请求记录')}</CardTitle>
         <CardDescription>
-          {t('默认只记录模型 / 耗时 / 结果状态。以下开关即时生效，无需重启。')}
+          {t('默认记录模型 / 耗时 / 结果状态 / 处理账号。以下开关即时生效，无需重启。')}
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
@@ -53,7 +53,7 @@ export function RequestLogSettings() {
           <div className="space-y-1">
             <Label>{t('记录详细元数据')}</Label>
             <div className="text-xs text-muted-foreground">
-              {t('来源 IP / 处理账号 / tokens / 请求类型 / 消息数；开启后请求列表显示对应列。')}
+              {t('来源 IP / tokens / 请求类型 / 消息数；开启后请求列表显示对应列。')}
             </div>
           </div>
           <Switch checked={settings.detail} disabled={busy}

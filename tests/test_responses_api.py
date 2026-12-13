@@ -31,7 +31,7 @@ def backend(monkeypatch):
     monkeypatch.setattr(server, '_acquire_response', lambda parent: server.AcquiredAccount(account), raising=False)
     monkeypatch.setattr(server.AcquiredAccount, 'release', lambda self: releases.append(True))
     monkeypatch.setattr(server.pool, 'mark_error', lambda *args: None)
-    return SimpleNamespace(calls=calls, uploads=uploads, releases=releases, state=state)
+    return SimpleNamespace(calls=calls, uploads=uploads, releases=releases, state=state, account=account)
 
 
 def sdk(client):
@@ -216,3 +216,34 @@ def test_cancelled_response_is_not_stored_and_drains_worker(backend, stream):
         assert backend.releases
     try: asyncio.run(run())
     finally: server._acquire_response = original_acquire
+
+
+@pytest.mark.parametrize('stream', [False, True])
+def test_responses_records_account_when_detail_off(backend, monkeypatch, stream):
+    from collections import deque
+    import request_log
+    backend.account.email = 'pool@example.com'
+    monkeypatch.setattr(request_log, '_detail_enabled', False)
+    monkeypatch.setattr(request_log, '_content_enabled', False)
+    monkeypatch.setattr(request_log, '_path', '')
+    monkeypatch.setattr(request_log, '_buf', deque())
+    token = request_log._current.set(None)
+    try:
+        with TestClient(server.app) as http:
+            client = sdk(http)
+            if stream:
+                with client.responses.stream(model='deepseek-chat', input='hello') as events:
+                    list(events)
+                    events.get_final_response()
+            else:
+                client.responses.create(model='deepseek-chat', input='hello')
+        rows = request_log.recent()
+        assert len(rows) == 1
+        row = rows[0]
+        assert row['account'] == 'pool@example.com'
+        assert row['account_id'] == 'account'
+        assert row['outcome'] == 'completed'
+        for key in ('ip', 'route', 'kind', 'stream', 'prompt_tokens', 'completion_tokens', 'messages', 'content'):
+            assert key not in row
+    finally:
+        request_log._current.reset(token)
