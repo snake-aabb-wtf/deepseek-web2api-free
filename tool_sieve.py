@@ -31,6 +31,13 @@ def _env_int(name: str, default: int) -> int:
 
 MAX_CAPTURE_BUFFER = _env_int("DSML_MAX_BUFFER_BYTES", 1024 * 1024)  # 1 MiB
 _TAG_SCAN_TRANSLATION = str.maketrans('ABCDEFGHIJKLMNOPQRSTUVWXYZ｜', 'abcdefghijklmnopqrstuvwxyz|')
+# Match tool_dsml._DSML_PREFIX, which uses ASCII \s (space/tab/CR/LF/FF/VT).
+_DSML_MARKER_SKIP = "|｜ \t\n\r\f\v"
+
+
+def has_declared_tools(tool_names) -> bool:
+    """True when at least one non-empty tool name was declared."""
+    return any(isinstance(name, str) and name.strip() for name in (tool_names or ()))
 
 
 @dataclass
@@ -102,9 +109,7 @@ class StreamSieve:
                 if suffix:
                     events.extend(self._drain_pending())
             elif self._capture_is_not_tool_markup():
-                events.append(SieveEvent("text", self._capture_buf))
-                self._capture_buf = ""
-                self._capturing = False
+                events.extend(self._reprocess_non_tool_capture())
             return events
 
         self._pending += chunk
@@ -132,9 +137,7 @@ class StreamSieve:
                 if suffix:
                     events.extend(self._drain_pending())
             elif self._capture_is_not_tool_markup():
-                events.append(SieveEvent("text", self._capture_buf))
-                self._capture_buf = ""
-                self._capturing = False
+                events.extend(self._reprocess_non_tool_capture())
         else:
             safe, hold = self._split_safe(self._pending)
             if safe:
@@ -173,9 +176,7 @@ class StreamSieve:
                     self._capturing = False
                     # Loop continues with any new pending.
                 elif self._capture_is_not_tool_markup():
-                    events.append(SieveEvent("text", self._capture_buf))
-                    self._capture_buf = ""
-                    self._capturing = False
+                    events.extend(self._reprocess_non_tool_capture())
                 else:
                     break
             else:
@@ -217,11 +218,19 @@ class StreamSieve:
         return events
 
     def _find_tool_start(self, text: str) -> int:
-        marker = find_dsml_start(text)
         folded = text.translate(_TAG_SCAN_TRANSLATION)
         positions = []
-        if marker >= 0 and self._dsml_marker_may_be_tool(text, marker):
-            positions.append(marker)
+        search_from = 0
+        while search_from < len(text):
+            relative = find_dsml_start(text[search_from:])
+            if relative < 0:
+                break
+            marker = search_from + relative
+            if self._dsml_marker_may_be_tool(text, marker):
+                positions.append(marker)
+                break
+            # A prose `<|DSML|...` marker must not hide a later real tool call.
+            search_from = marker + 1
         for tag in self._TOOL_STARTS:
             pos = folded.find(tag.lower())
             if pos >= 0:
@@ -231,6 +240,14 @@ class StreamSieve:
             if pos >= 0:
                 positions.append(pos)
         return min(positions, default=-1)
+
+    def _reprocess_non_tool_capture(self) -> list[SieveEvent]:
+        """Drop a false capture and rescan, so a later tool call is not lost."""
+        captured = self._capture_buf
+        self._capture_buf = ""
+        self._capturing = False
+        self._pending = captured + self._pending
+        return self._drain_pending()
 
     _TOOL_TAG_NAMES = ("tool_calls", "tool_call", "calls", "invoke")
     _MAX_OPEN_TAG = 256
@@ -243,11 +260,11 @@ class StreamSieve:
         idx = 0
         if folded.startswith("<"):
             idx = 1
-        while idx < len(folded) and folded[idx] in "| \t":
+        while idx < len(folded) and folded[idx] in _DSML_MARKER_SKIP:
             idx += 1
         if folded[idx:idx + 4] == "dsml":
             idx += 4
-            while idx < len(folded) and folded[idx] in "| \t":
+            while idx < len(folded) and folded[idx] in _DSML_MARKER_SKIP:
                 idx += 1
         tail = folded[idx:]
         if not tail:

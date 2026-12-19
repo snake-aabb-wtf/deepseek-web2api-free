@@ -14,7 +14,7 @@ from tool_dsml import (
     format_tool_calls_for_prompt,
     build_dsml_tool_prompt,
 )
-from tool_sieve import StreamSieve
+from tool_sieve import StreamSieve, has_declared_tools
 
 # ---- Pydantic models for Anthropic request ----
 
@@ -333,7 +333,7 @@ def stream_response(
         in_thinking = True
 
     parse_fn = lambda text: parse_dsml_tool_calls(text, tool_names)
-    sieve = StreamSieve(parse_fn=parse_fn, detect_tools=bool(tool_names))
+    sieve = StreamSieve(parse_fn=parse_fn, detect_tools=has_declared_tools(tool_names))
     full_buf = ""
     emitted_text = False
 
@@ -356,7 +356,7 @@ def stream_response(
 
         # Normal text token — feed to sieve
         full_buf += token
-        pending_calls = None
+        pending_calls = []
         for evt in sieve.feed(token):
             if evt.type == "text" and evt.data:
                 if in_thinking:
@@ -366,7 +366,7 @@ def stream_response(
                 yield _block_delta(idx, "text_delta", text=evt.data)
                 emitted_text = True
             elif evt.type == "tool_calls":
-                pending_calls = evt.data
+                pending_calls.extend(evt.data)
         if pending_calls:
             yield from _close()
             yield from _emit_tool_use_blocks(pending_calls, idx)

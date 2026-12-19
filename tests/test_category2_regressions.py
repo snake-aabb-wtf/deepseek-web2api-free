@@ -18,7 +18,7 @@ from tests.test_nonstream_reasoning import _run
 from tests.test_responses_api import backend
 from token_counter import count_text
 from tool_dsml import _cdata, extract_cdata, parse_dsml_tool_calls
-from tool_sieve import StreamSieve
+from tool_sieve import StreamSieve, has_declared_tools
 
 
 class _RawStreamResp(_FakeResp):
@@ -198,6 +198,150 @@ def test_openai_stream_does_not_reparse_after_prose(backend, monkeypatch):
     assert "visible prose" in response.text
     assert '"finish_reason": "tool_calls"' not in response.text
     assert '"finish_reason":"tool_calls"' not in response.text
+
+
+def _weather_dsml(city: str) -> str:
+    return (
+        "<|DSML|tool_calls>"
+        '<|DSML|invoke name="get_weather">'
+        f'<|DSML|parameter name="city">{city}</|DSML|parameter>'
+        "</|DSML|invoke>"
+        "</|DSML|tool_calls>"
+    )
+
+
+def test_sieve_keeps_both_tool_calls_from_one_chunk():
+    sieve = StreamSieve(
+        parse_fn=lambda text: parse_dsml_tool_calls(text, ["get_weather"]),
+        detect_tools=True,
+    )
+    text, calls, events = _collect(
+        sieve, [_weather_dsml("Paris") + " mid " + _weather_dsml("London") + " end"]
+    )
+    cities = [json.loads(call["function"]["arguments"])["city"] for call in calls]
+    assert cities == ["Paris", "London"]
+    assert "mid" in text
+    assert "end" in text
+    assert sum(1 for event in events if event.type == "tool_calls") == 2
+
+
+def test_openai_stream_emits_both_tool_calls_from_one_chunk(backend, monkeypatch):
+    backend.state.text = _weather_dsml("Paris") + " mid " + _weather_dsml("London") + " end"
+    monkeypatch.setattr(server, "_acquire", lambda **kwargs: server._acquire_response(None))
+    with TestClient(server.app) as http:
+        response = http.post("/v1/chat/completions", json={
+            "model": "deepseek-chat",
+            "stream": True,
+            "messages": [{"role": "user", "content": "weather"}],
+            "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {}}}],
+        })
+    assert response.status_code == 200, response.text
+    assert "Paris" in response.text
+    assert "London" in response.text
+    assert "tool_calls" in response.text
+
+
+def test_anthropic_stream_emits_both_tool_calls_from_one_chunk():
+    frames = list(stream_response(
+        "msg_1",
+        "deepseek-chat",
+        [_weather_dsml("Paris") + " mid " + _weather_dsml("London") + " end"],
+        ["get_weather"],
+    ))
+    joined = "".join(frames)
+    assert "Paris" in joined
+    assert "London" in joined
+    assert joined.count("tool_use") >= 2
+
+
+def test_sieve_finds_tool_call_after_prose_dsml_marker():
+    sieve = StreamSieve(
+        parse_fn=lambda text: parse_dsml_tool_calls(text, ["get_weather"]),
+        detect_tools=True,
+    )
+    payload = "see <|DSML|marker and " + _weather_dsml("Paris")
+    text, calls, _ = _collect(sieve, [payload])
+    assert len(calls) == 1
+    assert json.loads(calls[0]["function"]["arguments"]) == {"city": "Paris"}
+    assert "<|DSML|tool_calls>" not in text
+    assert "see <|DSML|marker and " in text
+
+
+def test_sieve_finds_tool_call_after_prose_dsml_marker_when_split():
+    sieve = StreamSieve(
+        parse_fn=lambda text: parse_dsml_tool_calls(text, ["get_weather"]),
+        detect_tools=True,
+    )
+    tool = _weather_dsml("Paris")
+    text, calls, _ = _collect(sieve, ["see <|DSML| marker " + tool[:22], tool[22:]])
+    assert len(calls) == 1
+    assert json.loads(calls[0]["function"]["arguments"]) == {"city": "Paris"}
+    assert "<|DSML|tool_calls>" not in text
+    assert "</|DSML|tool_calls>" not in text
+
+
+def test_sieve_detects_dsml_tool_call_with_newline_in_marker():
+    sieve = StreamSieve(
+        parse_fn=lambda text: parse_dsml_tool_calls(text, ["get_weather"]),
+        detect_tools=True,
+    )
+    payload = (
+        "<|DSML|\ntool_calls>"
+        '<|DSML|invoke name="get_weather"></|DSML|invoke>'
+        "</|DSML|tool_calls>"
+    )
+    text, calls, _ = _collect(sieve, [payload])
+    assert len(calls) == 1
+    assert text == ""
+
+
+def test_sieve_detects_chunked_dsml_tool_call_with_newline_in_marker():
+    sieve = StreamSieve(
+        parse_fn=lambda text: parse_dsml_tool_calls(text, ["get_weather"]),
+        detect_tools=True,
+    )
+    payload = (
+        "<|DSML|\ntool_calls>"
+        '<|DSML|invoke name="get_weather"></|DSML|invoke>'
+        "</|DSML|tool_calls>"
+    )
+    text, calls, _ = _collect(sieve, [payload[:10], payload[10:24], payload[24:]])
+    assert len(calls) == 1
+    assert "<|DSML|" not in text
+    assert "tool_calls>" not in text
+
+
+def test_has_declared_tools_rejects_blank_names():
+    assert has_declared_tools(["get_weather"]) is True
+    assert has_declared_tools([""]) is False
+    assert has_declared_tools(["  "]) is False
+    assert has_declared_tools([]) is False
+    assert has_declared_tools(None) is False
+
+
+def test_stream_response_does_not_detect_blank_tool_names():
+    payload = _weather_dsml("Paris")
+    frames = list(stream_response("msg_1", "deepseek-chat", [payload], ["  "]))
+    joined = "".join(frames)
+    assert "tool_use" not in joined
+    assert "Paris" in joined
+
+
+def test_stream_skips_non_string_v_payloads(monkeypatch):
+    ad = _adapter()
+    sse = (
+        "data: {\"p\":\"response/content\",\"o\":\"APPEND\",\"v\":[\"nope\"]}\n\n"
+        "data: {\"p\":\"response/content\",\"o\":\"APPEND\",\"v\":{\"x\":1}}\n\n"
+        "data: {\"p\":\"response/content\",\"o\":\"APPEND\",\"v\":7}\n\n"
+        "data: {\"v\":\"ok\"}\n\n"
+        "data: {\"p\":\"response/status\",\"o\":\"SET\",\"v\":\"FINISHED\"}\n\n"
+    )
+    monkeypatch.setattr(ad, "_pow_headers", lambda *a, **k: {})
+    monkeypatch.setattr(ad._client, "post", lambda *a, **k: _RawStreamResp(sse))
+    tokens = list(ad._chat_stream_once("sess-1", "prompt"))
+    assert "ok" in tokens
+    assert all(isinstance(token, (str, dict)) for token in tokens)
+    assert ["nope"] not in tokens
 
 
 def test_openai_stream_emits_surrounding_text_before_tool_calls(backend, monkeypatch):

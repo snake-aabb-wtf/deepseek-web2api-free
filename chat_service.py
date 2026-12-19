@@ -3,7 +3,7 @@ from contextlib import closing
 
 from chat_types import ChatEvent, ChatResult
 from tool_dsml import build_dsml_tool_prompt, format_tool_calls_for_prompt, parse_dsml_tool_calls
-from tool_sieve import StreamSieve
+from tool_sieve import StreamSieve, has_declared_tools
 from turn_preparation import prepare_turn
 
 
@@ -60,7 +60,7 @@ class ChatService:
     def events(cls, acquired, turn, options, tool_names, ready, *, batch_tools=False, on_token=None):
         sieve = StreamSieve(
             parse_fn=lambda text: parse_dsml_tool_calls(text, tool_names, include_undeclared=True),
-            detect_tools=bool(tool_names),
+            detect_tools=has_declared_tools(tool_names),
         )
         def converted(events):
             for event in events:

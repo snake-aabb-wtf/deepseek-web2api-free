@@ -59,7 +59,7 @@ from tool_dsml import (
     format_tool_calls_for_prompt,
     build_dsml_tool_prompt,
 )
-from tool_sieve import StreamSieve, SieveEvent
+from tool_sieve import StreamSieve, SieveEvent, has_declared_tools
 from anthropic_format import (
     AnthropicRequest,
     build_anthropic_prompt,
@@ -1322,7 +1322,7 @@ async def _handle_stream(proxy_id: str, prompt: str, tools: list[ToolDef] | None
             def _parse_fn(text):
                 return parse_dsml_tool_calls(text, tool_names)
 
-            sieve = StreamSieve(parse_fn=_parse_fn, detect_tools=bool(tool_names))
+            sieve = StreamSieve(parse_fn=_parse_fn, detect_tools=has_declared_tools(tool_names))
             full_buf = ""
             streamed_text = False
 
@@ -1355,7 +1355,7 @@ async def _handle_stream(proxy_id: str, prompt: str, tools: list[ToolDef] | None
 
                     # Normal text token (str) — feed to sieve
                     full_buf += token
-                    pending_calls = None
+                    pending_calls = []
                     for evt in sieve.feed(token):
                         if evt.type == "text":
                             if evt.data:
@@ -1369,7 +1369,7 @@ async def _handle_stream(proxy_id: str, prompt: str, tools: list[ToolDef] | None
                                 else:
                                     yield _openai_chunk(proxy_id, content=evt.data)
                         elif evt.type == "tool_calls":
-                            pending_calls = evt.data
+                            pending_calls.extend(evt.data)
                     if pending_calls:
                         for chunk in _emit_tool_calls_chunks(pending_calls, proxy_id):
                             yield chunk

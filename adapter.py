@@ -1227,7 +1227,7 @@ class DeepSeekAdapter:
                         ft = fragments[0].get('type', '')
                         frag_type = 'thinking' if ft == 'THINK' else 'content'
                         fc = fragments[0].get('content', '')
-                        if fc:
+                        if isinstance(fc, str) and fc:
                             if frag_type == 'thinking':
                                 yield {"__type": "thinking", "content": fc}
                             else:
@@ -1235,27 +1235,25 @@ class DeepSeekAdapter:
                     else:
                         frag_type = 'content'
                         content = resp_data.get('content', '')
-                        if content:
+                        if isinstance(content, str) and content:
                             yield content
                     continue
 
                 # Fragment content append (expert mode)
                 if p == "response/fragments/-1/content" and o == "APPEND":
-                    if frag_type == 'thinking':
-                        if v:
+                    if isinstance(v, str) and v:
+                        if frag_type == 'thinking':
                             yield {"__type": "thinking", "content": v}
-                    else:
-                        if v:
+                        else:
                             yield v
                     continue
 
                 # Fragment content without o (after fragment switch in batched responses)
                 if p == "response/fragments/-1/content" and not o:
-                    if frag_type == 'thinking':
-                        if v:
+                    if isinstance(v, str) and v:
+                        if frag_type == 'thinking':
                             yield {"__type": "thinking", "content": v}
-                    else:
-                        if v:
+                        else:
                             yield v
                     continue
 
@@ -1270,7 +1268,7 @@ class DeepSeekAdapter:
                         # Short answers may be entirely in the new fragment,
                         # with no subsequent content token (same as non-stream).
                         seed = v[0].get('content', '')
-                        if seed:
+                        if isinstance(seed, str) and seed:
                             if frag_type == 'thinking':
                                 yield {"__type": "thinking", "content": seed}
                             else:
@@ -1279,7 +1277,8 @@ class DeepSeekAdapter:
 
                 # Normal mode content
                 if p == "response/content" and o == "APPEND":
-                    yield v
+                    if isinstance(v, str) and v:
+                        yield v
                     continue
 
                 # Plain token event
