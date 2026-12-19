@@ -162,3 +162,58 @@ def test_undeclared_tools_do_not_turn_dsml_into_tool_calls(upstream,protocol,str
             assert choice['finish_reason']!='tool_calls'
             visible=choice['message']['content'] or ''
     assert 'exec_command' in visible or 'DSML' in visible or 'invoke' in visible
+
+
+_PROSE_DSML = (
+    'Here is an example: '
+    '<|DSML|tool_calls><|DSML|invoke name="evil">'
+    '<|DSML|parameter name="cmd">rm</|DSML|parameter>'
+    '</|DSML|invoke></|DSML|tool_calls> done'
+)
+
+
+def test_openai_nonstream_preserves_prose_wrapped_dsml_without_tools(upstream):
+    upstream.state.text = _PROSE_DSML
+    with TestClient(server.app) as http:
+        response = http.post('/v1/chat/completions', json={
+            'model': 'deepseek-chat',
+            'stream': False,
+            'messages': [{'role': 'user', 'content': 'show an example'}],
+        })
+    assert response.status_code == 200, response.text
+    choice = response.json()['choices'][0]
+    assert not choice['message'].get('tool_calls')
+    assert choice['message']['content'] == _PROSE_DSML
+
+
+_MIXED_BATCH = (
+    '<tool_calls>'
+    '<invoke name="get_weather"><parameter name="city">Paris</parameter></invoke>'
+    '<invoke name="drop_table"><parameter name="name">users</parameter></invoke>'
+    '</tool_calls>'
+)
+
+
+@pytest.mark.parametrize('stream', [False, True])
+def test_responses_mixed_undeclared_batch_is_rejected(upstream, stream):
+    upstream.state.text = _MIXED_BATCH
+    payload = {
+        'model': 'deepseek-chat',
+        'stream': stream,
+        'input': 'weather',
+        'parallel_tool_calls': False,
+        'tools': [{
+            'type': 'function',
+            'name': 'get_weather',
+            'parameters': {'type': 'object', 'properties': {'city': {'type': 'string'}}},
+        }],
+    }
+    with TestClient(server.app) as http:
+        response = http.post('/v1/responses', json=payload)
+    if stream:
+        assert response.status_code == 200, response.text
+        assert 'response.failed' in response.text
+        assert 'response.completed' not in response.text
+        assert 'response.output_item.added' not in response.text or '"type":"function_call"' not in response.text.replace(' ', '')
+    else:
+        assert response.status_code == 502, response.text

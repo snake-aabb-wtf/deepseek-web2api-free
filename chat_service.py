@@ -51,12 +51,16 @@ class ChatService:
     @classmethod
     def result(cls, acquired, turn, options, tool_names, ready):
         text, reasoning = cls.invoke(acquired, turn, options, ready)
-        calls, cleaned = parse_dsml_tool_calls(text, tool_names)
+        # Responses validates the whole batch, so undeclared invokes must
+        # remain visible instead of being dropped before that check.
+        calls, cleaned = parse_dsml_tool_calls(text, tool_names, include_undeclared=True)
         return ChatResult(cleaned if calls else text, reasoning, calls)
 
     @classmethod
     def events(cls, acquired, turn, options, tool_names, ready, *, batch_tools=False, on_token=None):
-        sieve = StreamSieve(parse_fn=lambda text: parse_dsml_tool_calls(text, tool_names))
+        sieve = StreamSieve(
+            parse_fn=lambda text: parse_dsml_tool_calls(text, tool_names, include_undeclared=True)
+        )
         def converted(events):
             for event in events:
                 if event.type == 'text' and event.data: yield ChatEvent('text', event.data)

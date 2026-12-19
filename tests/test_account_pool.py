@@ -142,6 +142,108 @@ def test_background_recover_does_not_spawn_duplicate_threads(clean_env, monkeypa
     assert _wait_until(lambda: account.id not in pool._recovering)
 
 
+class _GapLock:
+    """Release hook used to open the post-health recovery window."""
+
+    def __init__(self, inner, on_release):
+        self._inner = inner
+        self._on_release = on_release
+
+    def acquire(self, *args, **kwargs):
+        return self._inner.acquire(*args, **kwargs)
+
+    def release(self):
+        self._inner.release()
+        self._on_release()
+
+    def locked(self):
+        return self._inner.locked()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.release()
+        return False
+
+
+def test_background_recover_does_not_clobber_concurrent_acquire(clean_env, monkeypatch):
+    pool = _pool()
+    account = pool.add(token="race-token", cookies="race-cookie", email="toctou")
+    original_fp = account.fingerprint
+    health_returned = threading.Event()
+    raced = {"done": False}
+
+    def healthy(_acct):
+        health_returned.set()
+        return True
+
+    def on_release():
+        if raced["done"] or not health_returned.is_set():
+            return
+        if account.state == "error" and account.fingerprint == original_fp:
+            raced["done"] = True
+            pool.update(account.id, token="new-token", cookies="new-cookie")
+            acquired = pool.acquire()
+            assert acquired is account
+            assert account.state == "busy"
+
+    monkeypatch.setattr(pool, "check_health", healthy)
+    pool._lock = _GapLock(pool._lock, on_release)
+
+    for i in range(3):
+        pool.mark_error(account, f"fail-{i}")
+
+    assert _wait_until(lambda: account.id not in pool._recovering)
+    # The recovery reset now happens under the same lock as the state check,
+    # so the unlocked error window must not appear.
+    assert raced["done"] is False
+    assert account.state == "idle"
+    pool.update(account.id, token="new-token", cookies="new-cookie")
+    acquired = pool.acquire()
+    assert acquired is account
+    assert account.state == "busy"
+    pool.release(acquired)
+
+
+def test_background_recover_reset_holds_pool_lock(clean_env, monkeypatch):
+    pool = _pool()
+    account = pool.add(token="lock-token", cookies="lock-cookie", email="lock")
+    held = []
+    original = pool._mark_recovered_locked
+
+    def wrapped(acct):
+        held.append(pool._lock.locked())
+        original(acct)
+
+    monkeypatch.setattr(pool, "check_health", lambda acct: True)
+    monkeypatch.setattr(pool, "_mark_recovered_locked", wrapped)
+    for i in range(3):
+        pool.mark_error(account, f"fail-{i}")
+    assert _wait_until(lambda: account.state == "idle")
+    assert held == [True]
+
+
+def test_failed_recover_thread_start_clears_recovering(clean_env, monkeypatch):
+    pool = _pool()
+    account = pool.add(token="start-token", cookies="start-cookie", email="start")
+
+    real_start = threading.Thread.start
+
+    def boom(self):
+        if getattr(self, "_target", None) == pool._background_recover:
+            raise RuntimeError("thread start failed")
+        return real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", boom)
+    pool.mark_error(account, "fail-0")
+    pool.mark_error(account, "fail-1")
+    with pytest.raises(RuntimeError, match="thread start failed"):
+        pool.mark_error(account, "fail-2")
+    assert account.id not in pool._recovering
+
+
 def test_credential_update_during_recovery_is_respected(clean_env, monkeypatch):
     pool = _pool()
     account = pool.add(token="old-token", cookies="old-cookie", email="race")

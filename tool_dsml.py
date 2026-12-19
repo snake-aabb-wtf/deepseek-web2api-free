@@ -123,24 +123,34 @@ def extract_cdata(text: str) -> str:
     return text
 
 
-def parse_dsml_tool_calls(text: str, tool_names: list[str] | None = None) -> tuple[list[dict], str]:
+def parse_dsml_tool_calls(
+    text: str,
+    tool_names: list[str] | None = None,
+    *,
+    include_undeclared: bool = False,
+) -> tuple[list[dict], str]:
     """从文本中解析 DSML 工具调用，返回 (tool_calls, cleaned_text)
 
     ``tool_names`` is the client-declared allowlist. ``None`` or an empty
     list means no tools were offered, so DSML / ``<invoke>`` snippets stay
-    ordinary text. When names are provided, only those declared tools are
-    accepted as tool calls.
+    ordinary text and the original ``text`` is returned unchanged. When
+    names are provided, only those declared tools are accepted unless
+    ``include_undeclared`` is true, in which case undeclared invokes stay
+    in the batch so a caller can reject the whole set.
     """
     if not text:
         return [], text
 
+    allowed = {name.strip() for name in (tool_names or []) if isinstance(name, str) and name.strip()}
+    if not allowed:
+        return [], text
+
     normalized = strip_dsml_markup(text)
     tool_calls = []
-    allowed = {name.strip() for name in (tool_names or []) if isinstance(name, str) and name.strip()}
 
     def _accept(name: str, inner: str) -> None:
         cleaned_name = name.strip()
-        if cleaned_name not in allowed:
+        if not include_undeclared and cleaned_name not in allowed:
             return
         tc = _format_tool_call(cleaned_name, _parse_parameters(inner))
         if tc:
@@ -166,6 +176,8 @@ def parse_dsml_tool_calls(text: str, tool_names: list[str] | None = None) -> tup
         ):
             _accept(name, inner)
 
+    if not tool_calls:
+        return [], text
     cleaned = _clean_dsml_text(normalized)
     return tool_calls, cleaned
 

@@ -755,13 +755,12 @@ class DeepSeekAdapter:
             resp.raise_for_status()
             if owned_client is not None:
                 # Caller must close the response; that also closes this session.
-                try:
-                    resp._ds_owned_session = owned_client
-                except Exception:
-                    pass
+                # Transfer ownership only after the attachment succeeds so a
+                # slotted/frozen response cannot leak the temporary Session.
+                resp._ds_owned_session = owned_client
                 owned_client = None
             return resp
-        except Exception:
+        except BaseException:
             _close_quietly(resp)
             raise
         finally:

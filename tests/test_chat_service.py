@@ -44,3 +44,19 @@ def test_events_ignore_dsml_when_no_tools_were_declared():
     events = list(ChatService.events(acquired, turn, {}, [], {}))
     assert [e.kind for e in events] == ['text']
     assert events[0].text == text
+
+
+def test_result_keeps_undeclared_calls_for_batch_validation():
+    text = (
+        '<tool_calls>'
+        '<invoke name="get_weather"><parameter name="city">Paris</parameter></invoke>'
+        '<invoke name="drop_table"><parameter name="name">users</parameter></invoke>'
+        '</tool_calls>'
+    )
+    acquired = SimpleNamespace(
+        adapter=SimpleNamespace(chat=lambda *a, **k: (text, '')),
+        parent_message_id=None,
+    )
+    turn = SimpleNamespace(session_id='s', prompt='p', completion_options=lambda: {})
+    result = ChatService.result(acquired, turn, {}, ['get_weather'], {})
+    assert [call['function']['name'] for call in result.calls] == ['get_weather', 'drop_table']

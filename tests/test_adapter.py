@@ -441,6 +441,67 @@ class TestNonstreamSessionCleanup:
         assert content == "closed"
         assert closed == {"session": 1, "resp": 1}
 
+    def test_owned_session_is_closed_when_response_rejects_attachment(self, monkeypatch):
+        closed = {"session": 0, "resp": 0}
+
+        class _SlottedResp:
+            __slots__ = ("text", "status_code", "headers")
+
+            def __init__(self):
+                self.text = "unused"
+                self.status_code = 200
+                self.headers = {}
+
+            def raise_for_status(self):
+                pass
+
+            def close(self):
+                closed["resp"] += 1
+
+        class _Session:
+            def __init__(self, **kwargs):
+                pass
+
+            def post(self, *a, **k):
+                return _SlottedResp()
+
+            def close(self):
+                closed["session"] += 1
+
+        ad = _adapter()
+        monkeypatch.setattr(ad, "_pow_headers", lambda *a, **k: {})
+        monkeypatch.setattr(A.cffi_requests, "Session", _Session)
+        with pytest.raises(AttributeError):
+            ad._send_completion("sess-1", "prompt", stream=False)
+        assert closed == {"session": 1, "resp": 1}
+
+    def test_cancelled_completion_closes_response_and_owned_session(self, monkeypatch):
+        closed = {"session": 0, "resp": 0}
+
+        class _Resp(_FakeResp):
+            def raise_for_status(self):
+                raise KeyboardInterrupt()
+
+            def close(self):
+                closed["resp"] += 1
+
+        class _Session:
+            def __init__(self, **kwargs):
+                pass
+
+            def post(self, *a, **k):
+                return _Resp("partial")
+
+            def close(self):
+                closed["session"] += 1
+
+        ad = _adapter()
+        monkeypatch.setattr(ad, "_pow_headers", lambda *a, **k: {})
+        monkeypatch.setattr(A.cffi_requests, "Session", _Session)
+        with pytest.raises(KeyboardInterrupt):
+            ad._send_completion("sess-1", "prompt", stream=False)
+        assert closed == {"session": 1, "resp": 1}
+
 
 # ── hif signature headers ─────────────────────────────────────
 

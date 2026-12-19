@@ -415,7 +415,12 @@ class AccountPool:
                 args=(acct,),
                 daemon=True,
             )
-            t.start()
+            try:
+                t.start()
+            except Exception:
+                with self._lock:
+                    self._recovering.discard(acct.id)
+                raise
 
     def _background_recover(self, acct: Account) -> None:
         try:
@@ -424,12 +429,12 @@ class AccountPool:
             ok = self.check_health(acct)
             if ok:
                 with self._lock:
-                    unchanged = acct.fingerprint == fingerprint
-                    still_error = acct.state == "error"
-                # Credential updates during the probe already reset the
-                # account to idle; do not clobber that newer state.
-                if unchanged and still_error:
-                    self.mark_recovered(acct)
+                    # Credential updates during the probe already reset the
+                    # account to idle; a concurrent acquire may also have
+                    # marked it busy. Reset only while this probe still owns
+                    # the error state, and do it under the same lock hold.
+                    if acct.fingerprint == fingerprint and acct.state == "error":
+                        self._mark_recovered_locked(acct)
             log.info(
                 "background_recover_finished",
                 extra={"id": acct.id, "ok": ok, "error": acct.last_error},
@@ -443,13 +448,16 @@ class AccountPool:
             with self._lock:
                 self._recovering.discard(acct.id)
 
+    def _mark_recovered_locked(self, acct: Account) -> None:
+        acct.state = "idle"
+        acct.error_count = 0
+        acct.last_error = ""
+        acct._adapter = None
+
     def mark_recovered(self, acct: Account) -> None:
         """Public hook: reset error counters and return to idle."""
         with self._lock:
-            acct.state = "idle"
-            acct.error_count = 0
-            acct.last_error = ""
-            acct._adapter = None
+            self._mark_recovered_locked(acct)
 
     # ── Health check / relogin ─────────────────────────────────
 
