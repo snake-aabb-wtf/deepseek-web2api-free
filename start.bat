@@ -4,15 +4,13 @@ cd /d "%~dp0"
 title DeepSeek Chat API Proxy Server
 
 :: ============================================================
-::  0. 默认配置（可用系统环境变量 PORT / HOST 覆盖）
+::  0. 默认配置（优先级：系统环境变量 > .env > 127.0.0.1 / 8080）
+::     HOST / PORT 在定位 Python 后从 .env 解析，供端口检查与访问地址使用。
 :: ============================================================
-if "%PORT%"=="" set "PORT=8080"
-if "%HOST%"=="" set "HOST=127.0.0.1"
 set "REQ=requirements.txt"
 
 echo ==================================================
 echo    DeepSeek Chat API Proxy 启动器
-echo    HOST=%HOST%    PORT=%PORT%
 echo ==================================================
 echo.
 
@@ -45,6 +43,8 @@ if not defined PYTHON goto :no_python
 "%PYTHON%" -c "import sys;sys.exit(0 if sys.version_info>=(3,10) else 1)" >nul 2>&1 || goto :old_python
 for /f "tokens=*" %%v in ('"%PYTHON%" --version 2^>^&1') do set "PYVER=%%v"
 echo [1/6] 系统 Python: !PYVER!
+call :resolve_host_port
+echo        HOST=!HOST!    PORT=!PORT!
 echo.
 
 :: ============================================================
@@ -192,13 +192,37 @@ if not "%WEBUI_OPEN%"=="0" (
     echo   已跳过自动打开浏览器（WEBUI_OPEN=0）。
 )
 echo.
-"%PY%" -m uvicorn server:app --host %HOST% --port %PORT%
+"%PY%" server.py
 if errorlevel 1 (
     echo.
     echo   服务异常退出，请查看上方日志。
     pause
 )
 exit /b %errorlevel%
+
+
+:: ---------- 解析 HOST / PORT（系统环境变量 > .env > 默认值） ----------
+:resolve_host_port
+set "HP_FILE=%TEMP%\ds2api_hostport_%RANDOM%.txt"
+"%PYTHON%" -c "import os; from pathlib import Path; vals={}; p=Path('.env'); lines=p.read_text(encoding='utf-8', errors='replace').splitlines() if p.is_file() else []; [vals.__setitem__(k.strip(), v.strip().strip(chr(34)).strip(chr(39))) for line in lines for s in [line.strip()] if s and (not s.startswith('#')) and ('=' in s) for k,v in [s.split('=',1)]]; print((os.environ.get('HOST') or vals.get('HOST') or '127.0.0.1').strip() or '127.0.0.1'); print((os.environ.get('PORT') or vals.get('PORT') or '8080').strip() or '8080')" > "%HP_FILE%" 2>nul
+if exist "%HP_FILE%" (
+    set "HP_LINE=0"
+    for /f "usebackq tokens=* delims=" %%a in ("%HP_FILE%") do (
+        if "!HP_LINE!"=="0" (
+            set "HOST=%%a"
+            set "HP_LINE=1"
+        ) else if "!HP_LINE!"=="1" (
+            set "PORT=%%a"
+            set "HP_LINE=2"
+        )
+    )
+    del "%HP_FILE%" >nul 2>&1
+)
+if not defined HOST set "HOST=127.0.0.1"
+if not defined PORT set "PORT=8080"
+if "%HOST%"=="" set "HOST=127.0.0.1"
+if "%PORT%"=="" set "PORT=8080"
+goto :eof
 
 :: ---------- 错误处理 ----------
 :no_python

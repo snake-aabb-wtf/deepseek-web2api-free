@@ -7,7 +7,10 @@ import time
 from curl_cffi import CurlMime
 from curl_cffi.requests.exceptions import RequestException
 
+from env_boot import load_project_env
 from image_inputs import ImageAsset, ImageError
+
+load_project_env()
 
 BASE_URL = 'https://chat.deepseek.com'
 

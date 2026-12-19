@@ -29,6 +29,10 @@ import os
 import re
 import unicodedata
 
+from env_boot import load_project_env
+
+load_project_env()
+
 # 90k English chars; leave a safety margin so we stay comfortably under the
 # hard web-input limit even with framing differences.
 DEFAULT_LIMIT = int(os.environ.get("DEEPSEEK_PROMPT_CHAR_LIMIT", "88000") or 88000)

@@ -11,6 +11,10 @@ import sys
 import time
 from typing import Any
 
+from env_boot import load_project_env
+
+load_project_env()
+
 _LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
 _LOG_FORMAT = os.environ.get("LOG_FORMAT", "json").lower()  # json | text
 _LOGGER_NAME = "ds2api"

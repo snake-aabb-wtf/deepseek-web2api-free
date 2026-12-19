@@ -13,7 +13,10 @@ v2.2.0 fixes:
 import os
 from dataclasses import dataclass
 from typing import Any, Callable
+from env_boot import load_project_env
 from tool_dsml import tool_block_end, find_dsml_start, dsml_prefix_tail
+
+load_project_env()
 
 
 def _env_int(name: str, default: int) -> int:

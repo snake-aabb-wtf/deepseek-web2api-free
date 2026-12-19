@@ -5,6 +5,10 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 import os
 
+from env_boot import load_project_env
+
+load_project_env()
+
 
 class ImageError(Exception):
     def __init__(self, message: str, status: int = 400):

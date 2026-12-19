@@ -17,7 +17,10 @@ from logger import get_logger
 from stats_history import get_history, start_sampler
 from api_key_store import get_api_key_store
 from runtime_settings import get_settings, update_settings
+from env_boot import load_project_env
 import request_log
+
+load_project_env()
 
 log = get_logger("admin")
 

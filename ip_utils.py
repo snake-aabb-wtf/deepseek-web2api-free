@@ -18,6 +18,10 @@ import os
 import socket
 from typing import Iterable
 
+from env_boot import load_project_env
+
+load_project_env()
+
 from logger import get_logger
 
 log = get_logger("ip_utils")

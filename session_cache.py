@@ -34,7 +34,10 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Optional
 
+from env_boot import load_project_env
 from logger import get_logger
+
+load_project_env()
 
 log = get_logger("session_cache")
 

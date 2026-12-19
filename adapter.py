@@ -17,7 +17,6 @@ import random
 import threading
 import datetime
 from pathlib import Path
-from dotenv import load_dotenv
 from wasmtime import Store, Module, Instance
 
 try:
@@ -28,12 +27,16 @@ except ImportError as e:
         "Run: pip install -r requirements.txt"
     ) from e
 
+from env_boot import load_project_env
+
+# Load .env before importing modules that snapshot os.environ at import time.
+load_project_env()
+
 from logger import get_logger
 from prompt_compressor import compress_prompt, utf16_len, DEFAULT_LIMIT
 from runtime_settings import auto_delete_upstream_sessions
 from session_registry import REGISTRY
 
-load_dotenv()
 log = get_logger("adapter")
 
 BASE_URL = "https://chat.deepseek.com"
