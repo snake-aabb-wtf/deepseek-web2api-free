@@ -308,7 +308,7 @@ async def _app_lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="DeepSeek Chat API", version="4.2.0", lifespan=_app_lifespan)
+app = FastAPI(title="DeepSeek Chat API", version="4.3.0", lifespan=_app_lifespan)
 app.add_middleware(ImageBodyLimit)
 
 
