@@ -341,6 +341,167 @@ class TestChatStream:
         with pytest.raises(RateLimitError):
             list(ad.chat_stream("sess-1", "prompt"))
 
+    def test_status_only_stream_retries_instead_of_counting_as_yielded(self, monkeypatch):
+        ad = _adapter()
+        calls = {"n": 0}
+        empty_sse = (
+            "event: ready\ndata: {\"request_message_id\":1}\n\n"
+            "data: {\"p\":\"response/status\",\"o\":\"SET\",\"v\":\"FINISHED\"}\n\n"
+        )
+
+        def fake_post(*a, **k):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return _FakeStreamResp(empty_sse)
+            return _FakeStreamResp(
+                "event: ready\ndata: {\"request_message_id\":1}\n\n"
+                "data: {\"v\":\"retry-ok\"}\n\n"
+                "data: {\"p\":\"response/status\",\"o\":\"SET\",\"v\":\"FINISHED\"}\n\n"
+            )
+
+        monkeypatch.setattr(ad, "_pow_headers", lambda *a, **k: {})
+        monkeypatch.setattr(ad, "_client", type("C", (), {"post": fake_post})())
+        monkeypatch.setattr(ad, "create_session", lambda: "sess-2")
+        tokens = list(ad.chat_stream("sess-1", "prompt"))
+        assert "retry-ok" in tokens
+        assert calls["n"] == 2
+
+    def test_empty_content_chunks_do_not_block_empty_stream_retry(self, monkeypatch):
+        ad = _adapter()
+        calls = {"n": 0}
+
+        def fake_post(*a, **k):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return _FakeStreamResp(
+                    "data: {\"p\":\"response/content\",\"o\":\"APPEND\",\"v\":\"\"}\n\n"
+                    "data: {\"p\":\"response/status\",\"o\":\"SET\",\"v\":\"FINISHED\"}\n\n"
+                )
+            return _FakeStreamResp("data: {\"v\":\"after-empty\"}\n\n")
+
+        monkeypatch.setattr(ad, "_pow_headers", lambda *a, **k: {})
+        monkeypatch.setattr(ad, "_client", type("C", (), {"post": fake_post})())
+        monkeypatch.setattr(ad, "create_session", lambda: "sess-2")
+        tokens = list(ad.chat_stream("sess-1", "prompt"))
+        assert tokens[0] == "after-empty"
+        assert calls["n"] == 2
+
+    def test_retry_does_not_splice_after_content_was_yielded(self, monkeypatch):
+        ad = _adapter()
+        calls = {"n": 0}
+
+        def fake_post(*a, **k):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return _FakeStreamResp(
+                    "data: {\"v\":\"partial\"}\n\n"
+                    "event: hint\n"
+                    "data: {\"type\":\"error\",\"content\":\"频繁\","
+                    "\"finish_reason\":\"rate_limit_reached\"}\n\n"
+                )
+            return _FakeStreamResp("data: {\"v\":\"spliced\"}\n\n")
+
+        monkeypatch.setattr(ad, "_pow_headers", lambda *a, **k: {})
+        monkeypatch.setattr(ad, "_client", type("C", (), {"post": fake_post})())
+        monkeypatch.setattr(ad, "create_session", lambda: "sess-2")
+        monkeypatch.setattr(A.time, "sleep", lambda s: None)
+        seen = []
+        with pytest.raises(RateLimitError):
+            for token in ad.chat_stream("sess-1", "prompt"):
+                seen.append(token)
+        assert seen == ["partial"]
+        assert calls["n"] == 1
+
+
+class TestNonstreamSessionCleanup:
+    def test_nonstream_completion_closes_temporary_session_and_response(self, monkeypatch):
+        closed = {"session": 0, "resp": 0}
+
+        class _Resp(_FakeResp):
+            def close(self):
+                closed["resp"] += 1
+
+        class _Session:
+            def __init__(self, **kwargs):
+                pass
+
+            def post(self, *a, **k):
+                return _Resp(
+                    "event: ready\ndata: {\"request_message_id\":1}\n\n"
+                    "data: {\"v\":\"closed\"}\n\n"
+                )
+
+            def close(self):
+                closed["session"] += 1
+
+        ad = _adapter()
+        monkeypatch.setattr(ad, "_pow_headers", lambda *a, **k: {})
+        monkeypatch.setattr(A.cffi_requests, "Session", _Session)
+        content, _ = ad.chat("sess-1", "prompt")
+        assert content == "closed"
+        assert closed == {"session": 1, "resp": 1}
+
+    def test_owned_session_is_closed_when_response_rejects_attachment(self, monkeypatch):
+        closed = {"session": 0, "resp": 0}
+
+        class _SlottedResp:
+            __slots__ = ("text", "status_code", "headers")
+
+            def __init__(self):
+                self.text = "unused"
+                self.status_code = 200
+                self.headers = {}
+
+            def raise_for_status(self):
+                pass
+
+            def close(self):
+                closed["resp"] += 1
+
+        class _Session:
+            def __init__(self, **kwargs):
+                pass
+
+            def post(self, *a, **k):
+                return _SlottedResp()
+
+            def close(self):
+                closed["session"] += 1
+
+        ad = _adapter()
+        monkeypatch.setattr(ad, "_pow_headers", lambda *a, **k: {})
+        monkeypatch.setattr(A.cffi_requests, "Session", _Session)
+        with pytest.raises(AttributeError):
+            ad._send_completion("sess-1", "prompt", stream=False)
+        assert closed == {"session": 1, "resp": 1}
+
+    def test_cancelled_completion_closes_response_and_owned_session(self, monkeypatch):
+        closed = {"session": 0, "resp": 0}
+
+        class _Resp(_FakeResp):
+            def raise_for_status(self):
+                raise KeyboardInterrupt()
+
+            def close(self):
+                closed["resp"] += 1
+
+        class _Session:
+            def __init__(self, **kwargs):
+                pass
+
+            def post(self, *a, **k):
+                return _Resp("partial")
+
+            def close(self):
+                closed["session"] += 1
+
+        ad = _adapter()
+        monkeypatch.setattr(ad, "_pow_headers", lambda *a, **k: {})
+        monkeypatch.setattr(A.cffi_requests, "Session", _Session)
+        with pytest.raises(KeyboardInterrupt):
+            ad._send_completion("sess-1", "prompt", stream=False)
+        assert closed == {"session": 1, "resp": 1}
+
 
 # ── hif signature headers ─────────────────────────────────────
 

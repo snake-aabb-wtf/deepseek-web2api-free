@@ -75,6 +75,61 @@ def test_parse_dsml_tool_calls_empty():
     assert cleaned == "nothing here"
 
 
+_UNDECLARED_DSML = (
+    "<|DSML|tool_calls>"
+    '<|DSML|invoke name="get_weather">'
+    '<|DSML|parameter name="city"><![CDATA[Beijing]]></|DSML|parameter>'
+    "</|DSML|invoke>"
+    "</|DSML|tool_calls>"
+)
+
+
+def test_parse_dsml_tool_calls_requires_declared_tools():
+    prose = 'Here is an example: ' + _UNDECLARED_DSML + ' done'
+    for names in (None, []):
+        tcs, cleaned = parse_dsml_tool_calls(_UNDECLARED_DSML, names)
+        assert tcs == []
+        assert cleaned == _UNDECLARED_DSML
+        tcs, cleaned = parse_dsml_tool_calls(prose, names)
+        assert tcs == []
+        assert cleaned == prose
+    tcs, cleaned = parse_dsml_tool_calls(
+        '<invoke name="get_weather"><parameter name="city">Beijing</parameter></invoke>',
+        [],
+    )
+    assert tcs == []
+    assert "get_weather" in cleaned
+
+
+def test_parse_dsml_tool_calls_filters_undeclared_names():
+    text = (
+        "<tool_calls>"
+        '<invoke name="get_weather"><parameter name="city">Beijing</parameter></invoke>'
+        '<invoke name="drop_table"><parameter name="name">users</parameter></invoke>'
+        "</tool_calls>"
+    )
+    tcs, _ = parse_dsml_tool_calls(text, ["get_weather"])
+    assert [tc["function"]["name"] for tc in tcs] == ["get_weather"]
+
+
+def test_parse_dsml_tool_calls_keeps_undeclared_when_requested():
+    text = (
+        "<tool_calls>"
+        '<invoke name="get_weather"><parameter name="city">Beijing</parameter></invoke>'
+        '<invoke name="drop_table"><parameter name="name">users</parameter></invoke>'
+        "</tool_calls>"
+    )
+    tcs, _ = parse_dsml_tool_calls(text, ["get_weather"], include_undeclared=True)
+    assert [tc["function"]["name"] for tc in tcs] == ["get_weather", "drop_table"]
+
+
+def test_parse_dsml_tool_calls_returns_original_text_when_no_declared_call_matches():
+    text = 'prefix <|DSML|tool_calls><|DSML|invoke name="drop_table"></|DSML|invoke></|DSML|tool_calls> suffix'
+    tcs, cleaned = parse_dsml_tool_calls(text, ["get_weather"])
+    assert tcs == []
+    assert cleaned == text
+
+
 def test_auto_type_booleans():
     assert _auto_type("true") is True
     assert _auto_type("True") is True

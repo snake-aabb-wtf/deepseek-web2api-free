@@ -35,3 +35,28 @@ def test_opt_in_events_preserve_complete_tool_batch():
     batches = [e.calls for e in events if e.kind == 'tools']
     assert len(batches) == 1 and len(batches[0]) == 2
     assert [c['function']['arguments'] for c in batches[0]] == ['{"x": 1}', '{"x": 2}']
+
+
+def test_events_ignore_dsml_when_no_tools_were_declared():
+    text = '<tool_calls><invoke name="f"><parameter name="x">1</parameter></invoke></tool_calls>'
+    acquired = SimpleNamespace(adapter=SimpleNamespace(chat_stream=lambda *a, **k: (part for part in (text,))), parent_message_id=None)
+    turn = SimpleNamespace(session_id='s', prompt='p', completion_options=lambda: {})
+    events = list(ChatService.events(acquired, turn, {}, [], {}))
+    assert [e.kind for e in events] == ['text']
+    assert events[0].text == text
+
+
+def test_result_keeps_undeclared_calls_for_batch_validation():
+    text = (
+        '<tool_calls>'
+        '<invoke name="get_weather"><parameter name="city">Paris</parameter></invoke>'
+        '<invoke name="drop_table"><parameter name="name">users</parameter></invoke>'
+        '</tool_calls>'
+    )
+    acquired = SimpleNamespace(
+        adapter=SimpleNamespace(chat=lambda *a, **k: (text, '')),
+        parent_message_id=None,
+    )
+    turn = SimpleNamespace(session_id='s', prompt='p', completion_options=lambda: {})
+    result = ChatService.result(acquired, turn, {}, ['get_weather'], {})
+    assert [call['function']['name'] for call in result.calls] == ['get_weather', 'drop_table']

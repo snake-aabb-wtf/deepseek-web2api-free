@@ -147,6 +147,7 @@ class AccountPool:
         self._lock = threading.Lock()
         self._accounts: list[Account] = []
         self._next_idx = 0
+        self._recovering: set[str] = set()
         configured_store = Path(os.environ.get("ACCOUNT_STORE_PATH", str(DEFAULT_STORE_PATH)))
         if not configured_store.is_absolute():
             configured_store = Path(__file__).resolve().parent / configured_store
@@ -397,9 +398,15 @@ class AccountPool:
             acct.state = "error"
             acct.error_count += 1
             acct.last_error = error_msg
-            should_recover = acct.error_count >= _RECOVER_ERROR_THRESHOLD
+            should_recover = (
+                not _RECOVER_FLAG_DISABLED
+                and acct.error_count >= _RECOVER_ERROR_THRESHOLD
+                and acct.id not in self._recovering
+            )
+            if should_recover:
+                self._recovering.add(acct.id)
 
-        if should_recover and not _RECOVER_FLAG_DISABLED:
+        if should_recover:
             # Run the health check on a background thread so the request
             # thread isn't blocked. We don't wait for the result; acquire()
             # will see the new state next time.
@@ -408,11 +415,26 @@ class AccountPool:
                 args=(acct,),
                 daemon=True,
             )
-            t.start()
+            try:
+                t.start()
+            except Exception:
+                with self._lock:
+                    self._recovering.discard(acct.id)
+                raise
 
     def _background_recover(self, acct: Account) -> None:
         try:
+            with self._lock:
+                fingerprint = acct.fingerprint
             ok = self.check_health(acct)
+            if ok:
+                with self._lock:
+                    # Credential updates during the probe already reset the
+                    # account to idle; a concurrent acquire may also have
+                    # marked it busy. Reset only while this probe still owns
+                    # the error state, and do it under the same lock hold.
+                    if acct.fingerprint == fingerprint and acct.state == "error":
+                        self._mark_recovered_locked(acct)
             log.info(
                 "background_recover_finished",
                 extra={"id": acct.id, "ok": ok, "error": acct.last_error},
@@ -422,14 +444,20 @@ class AccountPool:
                 "background_recover_crashed",
                 extra={"id": acct.id, "error": str(e)},
             )
+        finally:
+            with self._lock:
+                self._recovering.discard(acct.id)
+
+    def _mark_recovered_locked(self, acct: Account) -> None:
+        acct.state = "idle"
+        acct.error_count = 0
+        acct.last_error = ""
+        acct._adapter = None
 
     def mark_recovered(self, acct: Account) -> None:
         """Public hook: reset error counters and return to idle."""
         with self._lock:
-            acct.state = "idle"
-            acct.error_count = 0
-            acct.last_error = ""
-            acct._adapter = None
+            self._mark_recovered_locked(acct)
 
     # ── Health check / relogin ─────────────────────────────────
 
@@ -439,9 +467,13 @@ class AccountPool:
         The probe creates an empty upstream chat. When auto-delete is on,
         that chat is removed immediately. It is not one of the user's web chats.
         """
+        with self._lock:
+            token, cookies, proxy = acct.token, acct.cookies, acct.proxy
+            fingerprint = acct.fingerprint
+        adapter = None
         try:
             adapter = DeepSeekAdapter(
-                token=acct.token, cookies=acct.cookies, proxy=acct.proxy or None,
+                token=token, cookies=cookies, proxy=proxy or None,
             )
             session_id = adapter.create_session()
             REGISTRY.record(acct.id, session_id)
@@ -453,10 +485,20 @@ class AccountPool:
             return True
         except Exception as e:
             with self._lock:
-                acct.state = "error"
-                acct.error_count += 1
-                acct.last_error = str(e)
+                # A concurrent credential update already restored idle; do
+                # not overwrite that newer state with this stale probe.
+                if acct.fingerprint == fingerprint:
+                    acct.state = "error"
+                    acct.error_count += 1
+                    acct.last_error = str(e)
             return False
+        finally:
+            close = getattr(adapter, "close", None) if adapter is not None else None
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
 
     def relogin_by_id(self, account_id: str) -> tuple[bool, str]:
         """Attempt to heal an error account by testing credentials."""

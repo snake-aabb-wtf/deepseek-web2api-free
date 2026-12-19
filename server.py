@@ -1238,7 +1238,8 @@ def _handle_nonstream(proxy_id: str, prompt: str, tools: list[ToolDef] | None = 
 
     tool_names = _get_tool_names(tools)
     tool_calls, cleaned = _parse_response_for_tools(content, tool_names)
-    total = prompt_tokens + count_text(cleaned or content)
+    visible = cleaned if tool_calls else content
+    total = prompt_tokens + count_text(visible)
 
     if tool_calls:
         return {
@@ -1269,7 +1270,7 @@ def _handle_nonstream(proxy_id: str, prompt: str, tools: list[ToolDef] | None = 
     # silently lost the chain while `stream=true` emitted it.
     message: dict = {
         "role": "assistant",
-        "content": cleaned or content,
+        "content": visible,
     }
     if thinking:
         message["reasoning_content"] = thinking
@@ -1286,7 +1287,7 @@ def _handle_nonstream(proxy_id: str, prompt: str, tools: list[ToolDef] | None = 
         }],
         "usage": {
             "prompt_tokens": prompt_tokens,
-            "completion_tokens": count_text(cleaned or content),
+            "completion_tokens": count_text(visible),
             "total_tokens": total,
         },
     }

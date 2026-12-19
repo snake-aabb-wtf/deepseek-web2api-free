@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import threading
 import time
 from collections import deque
@@ -185,24 +186,49 @@ def finish(success: bool = True, prompt_tokens: int = 0,
 def _append_line(row: dict) -> None:
     """Append one row to the jsonl and enforce the on-disk line cap."""
     global _write_count
+    parent = os.path.dirname(_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     with open(_path, "a", encoding="utf-8") as f:
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
     _write_count += 1
     if _write_count >= MAX_FILE_LINES:
         _trim_file()
-        _write_count = MAX_FILE_LINES
+        _write_count = 0
 
 
 def _trim_file() -> None:
     """Rewrite the jsonl keeping only the newest MAX_FILE_LINES rows."""
+    tmp_name = None
     try:
+        parent = os.path.dirname(_path) or "."
+        os.makedirs(parent, exist_ok=True)
         with open(_path, "r", encoding="utf-8") as f:
             lines = f.readlines()
-        if len(lines) > MAX_FILE_LINES:
-            with open(_path, "w", encoding="utf-8") as f:
-                f.writelines(lines[-MAX_FILE_LINES:])
+        if len(lines) <= MAX_FILE_LINES:
+            return
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{os.path.basename(_path)}.",
+            suffix=".tmp",
+            dir=parent,
+            text=True,
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.writelines(lines[-MAX_FILE_LINES:])
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, _path)
+        tmp_name = None
+        os.chmod(_path, 0o600)
     except Exception:  # noqa: BLE001
         pass
+    finally:
+        if tmp_name and os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
 
 
 def recent(limit: int = 100, offset: int = 0) -> list[dict]:

@@ -59,18 +59,63 @@ class ResponseStore:
             self.history(scope, parent, extra_depth=1, extra_bytes=delta_bytes)
             key = (scope, response['id'])
             if key in self._records: raise ResponseError('Response IDs are immutable', 409)
-            owned = [k for k in self._records if k[0] == scope]
-            while len(owned) >= self.per_caller:
-                self._remove(owned.pop(0))
-            while self._records and (len(self._records) >= self.max_records or self._bytes + len(raw) > self.max_bytes):
-                self._remove(next(iter(self._records)))
-            # Never publish a child whose parent was evicted to make room.
-            if parent:
-                try: self.history(scope, parent, extra_depth=1, extra_bytes=delta_bytes)
-                except ResponseError:
-                    raise ResponseError('Parent history evicted by storage limits; resend complete input', 409, 'response_context_unavailable') from None
+            protected = self._ancestor_keys(scope, parent)
+            victims = self._eviction_plan(scope, protected, len(raw))
+            if parent and any(item not in self._records or item in victims for item in protected):
+                raise ResponseError('Parent history evicted by storage limits; resend complete input', 409, 'response_context_unavailable')
+            remaining = len(self._records) - len(victims)
+            remaining_bytes = self._bytes - sum(len(self._records[item][1]) for item in victims)
+            remaining_owned = sum(1 for item in self._records if item[0] == scope and item not in victims)
+            if (remaining_owned >= self.per_caller or remaining >= self.max_records
+                    or remaining_bytes + len(raw) > self.max_bytes):
+                raise ResponseError('Parent history evicted by storage limits; resend complete input', 409, 'response_context_unavailable')
+            for item in victims:
+                self._remove(item)
             self._records[key] = (self.clock() + self.ttl, raw)
             self._bytes += len(raw)
+
+    def _ancestor_keys(self, scope, response_id):
+        keys = []
+        seen = set()
+        while response_id:
+            if response_id in seen:
+                break
+            seen.add(response_id)
+            key = (scope, response_id)
+            item = self._records.get(key)
+            if item is None:
+                break
+            keys.append(key)
+            response_id = json.loads(item[1]).get('parent')
+        return keys
+
+    def _eviction_plan(self, scope, protected, incoming_bytes):
+        """Return records that must be dropped to fit ``incoming_bytes``.
+
+        Ancestors in ``protected`` are never selected. The plan is computed
+        without mutating ``self._records`` so a failed put can leave the
+        store untouched.
+        """
+        protected = set(protected)
+        victims = []
+        remaining = OrderedDict(self._records)
+        owned = [k for k in remaining if k[0] == scope]
+        while len(owned) >= self.per_caller:
+            victim = next((k for k in owned if k not in protected), None)
+            if victim is None:
+                break
+            owned.remove(victim)
+            victims.append(victim)
+            remaining.pop(victim, None)
+        remaining_bytes = self._bytes - sum(len(self._records[k][1]) for k in victims)
+        while remaining and (len(remaining) >= self.max_records or remaining_bytes + incoming_bytes > self.max_bytes):
+            victim = next((k for k in remaining if k not in protected), None)
+            if victim is None:
+                break
+            victims.append(victim)
+            remaining_bytes -= len(remaining[victim][1])
+            remaining.pop(victim)
+        return victims
 
     def history(self, scope, response_id, *, extra_depth=0, extra_bytes=0):
         with self._lock:
