@@ -1,6 +1,6 @@
 # DeepSeek Chat API Proxy
 
-**v4.2.0** 新增英文管理界面。登录后可在顶栏切换中文或英文，浏览器会记住选择。[发布与升级说明](docs/release-notes/v4.2.0.md)
+**v4.3.0** 新增上下文压缩、请求列表、API Key 加密复制和上游会话自动清理，并修复启动配置与多项稳定性问题。[发布与升级说明](docs/release-notes/v4.3.0.md)
 
 > 将 DeepSeek Chat (chat.deepseek.com) 的私有 API 转换为 OpenAI / Anthropic 兼容格式。
 
