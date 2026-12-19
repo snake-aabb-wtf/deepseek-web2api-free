@@ -179,7 +179,8 @@ def build_anthropic_prompt(
                         elif block.type == "text":
                             text_parts.append(block.text or "")
                 if text_parts:
-                    parts.append(f"User: {'\n'.join(text_parts)}")
+                    joined = "\n".join(text_parts)
+                    parts.append(f"User: {joined}")
             else:
                 parts.append(f"User: {content}")
         elif role == "assistant":
