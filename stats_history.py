@@ -18,6 +18,10 @@ import time
 from collections import deque
 from typing import TYPE_CHECKING
 
+from env_boot import load_project_env
+
+load_project_env()
+
 if TYPE_CHECKING:
     from admin import StatsSnapshot
 

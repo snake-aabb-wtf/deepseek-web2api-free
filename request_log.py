@@ -21,6 +21,10 @@ from collections import deque
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 
+from env_boot import load_project_env
+
+load_project_env()
+
 MAX_ROWS = 500
 #: Whether to persist message bodies / reply text. Off by default: only
 #: metadata (model, latency, outcome, tokens, account) is recorded unless

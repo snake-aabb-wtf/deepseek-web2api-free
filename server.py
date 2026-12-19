@@ -12,19 +12,23 @@ import time
 import uuid
 import hashlib
 import asyncio
-from contextlib import aclosing
 from typing import Optional, Union, Any
 
 import uvicorn
-from dotenv import load_dotenv
 import os as _os
 from pathlib import Path
+from contextlib import aclosing, asynccontextmanager
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse, FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
+
+from env_boot import claim_startup_check, load_project_env
+
+# Load .env before importing modules that snapshot os.environ at import time.
+load_project_env()
 
 from image_inputs import ImageAttachment, ImageError, normalize_images
 from image_http import ImageBodyLimit, image_error_response
@@ -74,7 +78,6 @@ from session_registry import REGISTRY
 from runtime_settings import auto_delete_upstream_sessions
 from api_key_store import get_api_key_store
 
-load_dotenv()
 configure_from_env()
 log = get_logger("server")
 request_log.configure(os.path.dirname(os.path.abspath(__file__)))
@@ -298,7 +301,14 @@ def _check_rate_limit(request: Request) -> dict:
     return headers
 
 
-app = FastAPI(title="DeepSeek Chat API", version="4.2.0")
+@asynccontextmanager
+async def _app_lifespan(_app: FastAPI):
+    """Run fatal startup checks for every launch mode, including uvicorn/TestClient."""
+    _validate_startup()
+    yield
+
+
+app = FastAPI(title="DeepSeek Chat API", version="4.2.0", lifespan=_app_lifespan)
 app.add_middleware(ImageBodyLimit)
 
 
@@ -363,6 +373,8 @@ if pool.count() == 0:
 # ── Startup safety checks ────────────────────────────────────────────
 def _validate_startup() -> None:
     """Run fatal pre-flight checks; raise SystemExit on hard failures."""
+    if not claim_startup_check():
+        return
     binding_public = HOST in {"0.0.0.0", "::"}  # noqa: S104 — by design
     weak_password = is_admin_password_weak()
 

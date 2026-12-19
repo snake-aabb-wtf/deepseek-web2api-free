@@ -16,7 +16,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-from dotenv import load_dotenv
+from env_boot import load_project_env
+
+load_project_env()
+
 from adapter import DeepSeekAdapter
 from runtime_settings import auto_delete_upstream_sessions
 from session_registry import REGISTRY
@@ -30,8 +33,6 @@ from crypto import (
     maybe_upgrade_store_file,
 )
 from logger import get_logger
-
-load_dotenv()
 
 log = get_logger("account_pool")
 

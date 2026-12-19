@@ -21,7 +21,10 @@ import time
 from collections import deque
 from typing import Optional
 
+from env_boot import load_project_env
 from logger import get_logger
+
+load_project_env()
 
 log = get_logger("rate_limiter")
 

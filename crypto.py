@@ -34,6 +34,10 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+from env_boot import load_project_env
+
+load_project_env()
+
 try:
     from cryptography.fernet import Fernet, InvalidToken
     _HAVE_FERNET = True

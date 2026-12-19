@@ -5,7 +5,10 @@ import os
 import threading
 import time
 
+from env_boot import load_project_env
 from responses_errors import ResponseError
+
+load_project_env()
 
 
 def setting(name, default):

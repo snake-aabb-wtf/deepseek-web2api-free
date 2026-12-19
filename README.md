@@ -96,6 +96,10 @@ MODEL_NAME=deepseek-chat
 # MODEL_ROUTES={"my-model":"thinking"}
 
 # 可选：监听地址/端口（默认 127.0.0.1:8080）
+# `python server.py` 与 start.bat 会读取这里的 HOST/PORT。
+# 直接运行 `uvicorn server:app` 时，监听地址由 --host/--port 决定；
+# 若要用文件配置 uvicorn，请使用 `uvicorn --env-file .env` 并设置
+# UVICORN_HOST / UVICORN_PORT。优先级：系统环境变量 > .env > 默认值。
 HOST=127.0.0.1
 PORT=8080
 
@@ -118,10 +122,16 @@ SEARCH=auto
 #   - WebUI 产物缺失时自动 npm 构建（set WEBUI_REBUILD=1 强制重建）
 #   - 只结束本项目的旧进程，绝不误杀占用端口的其他服务
 #   - 启动前打印访问地址，默认 3 秒后自动打开浏览器（set WEBUI_OPEN=0 跳过）
+#   - 读取 .env 中的 HOST/PORT（系统环境变量优先），并执行启动安全检查
 start.bat
 
-# 手动启动（已在虚拟环境中）：
-#   .venv\Scripts\python -m uvicorn server:app --host 127.0.0.1 --port 8080
+# 手动启动（已在虚拟环境中，会读取 .env 的 HOST/PORT 并执行启动检查）：
+python server.py
+
+# 若直接使用 uvicorn，监听地址由命令行决定，不会自动采用 .env 的 HOST/PORT：
+#   python -m uvicorn server:app --host 127.0.0.1 --port 8080
+#   python -m uvicorn server:app --env-file .env
+# 使用 --env-file 时，uvicorn 读取的是 UVICORN_HOST / UVICORN_PORT。
 ```
 
 启动后终端会显示访问地址并自动打开浏览器；日志示例：
@@ -201,8 +211,8 @@ chmod 600 project_dir/data/accounts.json && chmod 700 project_dir/data
 # 2. 配 API 鉴权（非交互必需，否则 /v1/* → 503）
 #    首次启动后登录 WebUI，在「设置」页创建 API Key
 
-# 3. 启动
-python -m uvicorn server:app --host 127.0.0.1 --port 8080
+# 3. 启动（读取 .env 的 HOST/PORT，并执行启动安全检查）
+python server.py
 ```
 
 - **改存储路径**：`ACCOUNT_STORE_PATH` 环境变量。
@@ -809,13 +819,15 @@ Invoke-RestMethod -Uri http://localhost:8080/v1/chat/completions `
 
 ### Q: `.env` 修改后没有生效
 
-需要重启服务器进程。FastAPI 的 reload 模式不会重新加载环境变量：
+需要重启服务器进程。FastAPI 的 reload 模式不会重新加载环境变量。系统环境变量优先于 `.env`。
+
+`HOST` / `PORT` 只在 `python server.py` 或 `start.bat` 启动时从 `.env` 生效。直接运行 `uvicorn server:app` 时，监听地址由 `--host` / `--port` 决定；若使用 `uvicorn --env-file .env`，对应变量是 `UVICORN_HOST` / `UVICORN_PORT`。
 
 ```bash
 # 先杀掉旧进程
 taskkill /F /IM python.exe
 # 再重新启动
-python -m uvicorn server:app --host 0.0.0.0 --port 8080
+python server.py
 ```
 
 ### Q: 浏览器插件（如 YouTube 字幕翻译）请求失败，日志显示 405 Method Not Allowed
@@ -849,8 +861,8 @@ DeepSeek 的 Token 有效期不明确。认证失败可能是 HTTP 401/403，也
 
 | 变量 | 默认值 | 必填 | 说明 |
 |------|--------|------|------|
-| `HOST` | `127.0.0.1` | 否 | 监听地址。`0.0.0.0` 配合默认 admin 密码时拒绝启动 |
-| `PORT` | `8080` | 否 | 服务器监听端口 |
+| `HOST` | `127.0.0.1` | 否 | 监听地址。`python server.py` / `start.bat` 会读取 `.env`；直接 `uvicorn server:app` 需 `--host` 或 `UVICORN_HOST`。`0.0.0.0` 配合默认 admin 密码时拒绝启动 |
+| `PORT` | `8080` | 否 | 监听端口。`python server.py` / `start.bat` 会读取 `.env`；直接 `uvicorn server:app` 需 `--port` 或 `UVICORN_PORT` |
 | `ALLOW_UNAUTHENTICATED_API` | `false` | 否 | 是否允许 `/v1/*` 无鉴权访问；公网部署不要开启 |
 | `ALLOW_INSECURE_PUBLIC_DEFAULTS` | `false` | 否 | 显式确认在公网上使用默认密码（不建议） |
 

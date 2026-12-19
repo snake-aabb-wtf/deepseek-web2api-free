@@ -14,6 +14,9 @@ import time
 from pathlib import Path
 
 from crypto import encrypt_str, decrypt_str, is_enabled as crypto_enabled
+from env_boot import load_project_env
+
+load_project_env()
 
 
 _DEFAULT_PATH = Path(__file__).resolve().parent / "data" / "api_keys.sqlite3"

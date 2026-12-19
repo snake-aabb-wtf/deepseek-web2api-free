@@ -97,6 +97,10 @@ MODEL_NAME=deepseek-chat
 # MODEL_ROUTES={"my-model":"thinking"}
 
 # Optional: listen address/port (default 127.0.0.1:8080)
+# `python server.py` and start.bat read HOST/PORT from this file.
+# Direct `uvicorn server:app` takes the listen address from --host/--port;
+# to configure uvicorn from a file, use `uvicorn --env-file .env` with
+# UVICORN_HOST / UVICORN_PORT. Precedence: OS environment > .env > defaults.
 HOST=127.0.0.1
 PORT=8080
 
@@ -119,10 +123,16 @@ For the full list of variables, see `.env.example` and [AGENTS.md](AGENTS.md).
 #   - Auto-runs npm build when WebUI artifacts are missing (set WEBUI_REBUILD=1 to force rebuild)
 #   - Only kills this project's own old processes, never kills other services on the port
 #   - Prints the access URL before startup, auto-opens the browser after 3s (set WEBUI_OPEN=0 to skip)
+#   - Reads HOST/PORT from .env (OS environment wins) and runs startup safety checks
 start.bat
 
-# Manual startup (already in venv):
-#   .venv\Scripts\python -m uvicorn server:app --host 127.0.0.1 --port 8080
+# Manual startup (already in venv; reads HOST/PORT from .env and runs startup checks):
+python server.py
+
+# Direct uvicorn uses CLI flags for the listen address and does not apply HOST/PORT from .env:
+#   python -m uvicorn server:app --host 127.0.0.1 --port 8080
+#   python -m uvicorn server:app --env-file .env
+# With --env-file, uvicorn reads UVICORN_HOST / UVICORN_PORT.
 ```
 
 After startup the terminal shows the access URL and auto-opens the browser; sample logs:
@@ -201,8 +211,8 @@ chmod 600 project_dir/data/accounts.json && chmod 700 project_dir/data
 # 2. Configure API auth (required for non-interactive use, else /v1/* → 503)
 #    After startup, log into the WebUI and create an API key in Settings.
 
-# 3. Start
-python -m uvicorn server:app --host 127.0.0.1 --port 8080
+# 3. Start (reads HOST/PORT from .env and runs startup safety checks)
+python server.py
 ```
 
 - **Change the store path**: `ACCOUNT_STORE_PATH` environment variable.
@@ -808,13 +818,15 @@ Invoke-RestMethod -Uri http://localhost:8080/v1/chat/completions `
 
 ### Q: Changes to `.env` don't take effect
 
-You need to restart the server process. FastAPI's reload mode does not reload environment variables:
+You need to restart the server process. FastAPI's reload mode does not reload environment variables. OS environment variables take precedence over `.env`.
+
+`HOST` / `PORT` from `.env` apply when launching with `python server.py` or `start.bat`. Direct `uvicorn server:app` takes the listen address from `--host` / `--port`; with `uvicorn --env-file .env`, the matching variables are `UVICORN_HOST` / `UVICORN_PORT`.
 
 ```bash
 # First kill the old process
 taskkill /F /IM python.exe
 # Then restart
-python -m uvicorn server:app --host 0.0.0.0 --port 8080
+python server.py
 ```
 
 ### Q: Browser extensions (e.g. YouTube subtitle translation) fail, logs show 405 Method Not Allowed
@@ -848,8 +860,8 @@ DeepSeek's token validity is unclear. Authentication can fail with HTTP 401/403 
 
 | Variable | Default | Required | Description |
 |------|--------|------|------|
-| `HOST` | `127.0.0.1` | no | Listen address. `0.0.0.0` refuses to start with default admin password |
-| `PORT` | `8080` | no | Server listen port |
+| `HOST` | `127.0.0.1` | no | Listen address. `python server.py` / `start.bat` read `.env`; direct `uvicorn server:app` needs `--host` or `UVICORN_HOST`. `0.0.0.0` refuses to start with default admin password |
+| `PORT` | `8080` | no | Listen port. `python server.py` / `start.bat` read `.env`; direct `uvicorn server:app` needs `--port` or `UVICORN_PORT` |
 | `ALLOW_UNAUTHENTICATED_API` | `false` | no | whether to allow unauthenticated `/v1/*` access; do NOT enable for public |
 | `ALLOW_INSECURE_PUBLIC_DEFAULTS` | `false` | no | explicitly confirm using default password on public internet (not recommended) |
 
