@@ -249,3 +249,34 @@ def test_lifespan_refuses_public_bind_with_weak_password(isolated_dotenv):
     assert result.returncode != 0, combined
     assert "Refusing to start with default admin password on a public bind" in combined
     assert "SystemExit: 2" in combined
+
+
+def test_python_server_refusal_banner_is_printed_once(isolated_dotenv):
+    if isolated_dotenv.exists():
+        isolated_dotenv.unlink()
+    env = os.environ.copy()
+    env.update(
+        {
+            "HOST": "0.0.0.0",
+            "DEEPSEEK_ADMIN_PASSWORD": "admin",
+            "ALLOW_INSECURE_PUBLIC_DEFAULTS": "false",
+            "ACCOUNT_STORE_PATH": str(PROJECT_ROOT / "data" / "accounts.ci.json"),
+            "API_KEY_STORE_PATH": str(
+                Path(tempfile.gettempdir()) / f"ds2api-envtest-{os.getpid()}.sqlite3"
+            ),
+        }
+    )
+    result = subprocess.run(
+        [sys.executable, "server.py"],
+        cwd=str(PROJECT_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    combined = result.stderr + result.stdout
+    assert result.returncode == 2, combined
+    assert combined.count("FATAL: Refusing to start with default admin password on a public bind.") == 1
+    assert ("=" * 72) in combined
+    assert "\n=\n=\n=" not in combined

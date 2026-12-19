@@ -98,9 +98,10 @@ MODEL_NAME=deepseek-chat
 
 # Optional: listen address/port (default 127.0.0.1:8080)
 # `python server.py` and start.bat read HOST/PORT from this file.
-# Direct `uvicorn server:app` takes the listen address from --host/--port;
-# to configure uvicorn from a file, use `uvicorn --env-file .env` with
-# UVICORN_HOST / UVICORN_PORT. Precedence: OS environment > .env > defaults.
+# Direct `uvicorn server:app` takes the listen address from --host/--port
+# or from UVICORN_HOST / UVICORN_PORT in the process environment.
+# `uvicorn --env-file .env` loads the file after Click has already chosen
+# the bind address, so UVICORN_* values in .env do not change the listen port.
 HOST=127.0.0.1
 PORT=8080
 
@@ -131,8 +132,8 @@ python server.py
 
 # Direct uvicorn uses CLI flags for the listen address and does not apply HOST/PORT from .env:
 #   python -m uvicorn server:app --host 127.0.0.1 --port 8080
-#   python -m uvicorn server:app --env-file .env
-# With --env-file, uvicorn reads UVICORN_HOST / UVICORN_PORT.
+#   UVICORN_HOST=127.0.0.1 UVICORN_PORT=8080 python -m uvicorn server:app
+# `--env-file .env` does not apply UVICORN_HOST / UVICORN_PORT from the file to the bind address.
 ```
 
 After startup the terminal shows the access URL and auto-opens the browser; sample logs:
@@ -820,7 +821,7 @@ Invoke-RestMethod -Uri http://localhost:8080/v1/chat/completions `
 
 You need to restart the server process. FastAPI's reload mode does not reload environment variables. OS environment variables take precedence over `.env`.
 
-`HOST` / `PORT` from `.env` apply when launching with `python server.py` or `start.bat`. Direct `uvicorn server:app` takes the listen address from `--host` / `--port`; with `uvicorn --env-file .env`, the matching variables are `UVICORN_HOST` / `UVICORN_PORT`.
+`HOST` / `PORT` from `.env` apply when launching with `python server.py` or `start.bat`. Direct `uvicorn server:app` takes the listen address from `--host` / `--port` or from `UVICORN_HOST` / `UVICORN_PORT` in the process environment. `uvicorn --env-file .env` loads application settings, but it does not change the bind address Click already chose.
 
 ```bash
 # First kill the old process
@@ -860,8 +861,8 @@ DeepSeek's token validity is unclear. Authentication can fail with HTTP 401/403 
 
 | Variable | Default | Required | Description |
 |------|--------|------|------|
-| `HOST` | `127.0.0.1` | no | Listen address. `python server.py` / `start.bat` read `.env`; direct `uvicorn server:app` needs `--host` or `UVICORN_HOST`. `0.0.0.0` refuses to start with default admin password |
-| `PORT` | `8080` | no | Listen port. `python server.py` / `start.bat` read `.env`; direct `uvicorn server:app` needs `--port` or `UVICORN_PORT` |
+| `HOST` | `127.0.0.1` | no | Listen address. `python server.py` / `start.bat` read `.env`; direct `uvicorn server:app` needs `--host` or `UVICORN_HOST` in the process environment. `0.0.0.0` refuses to start with default admin password |
+| `PORT` | `8080` | no | Listen port. `python server.py` / `start.bat` read `.env`; direct `uvicorn server:app` needs `--port` or `UVICORN_PORT` in the process environment |
 | `ALLOW_UNAUTHENTICATED_API` | `false` | no | whether to allow unauthenticated `/v1/*` access; do NOT enable for public |
 | `ALLOW_INSECURE_PUBLIC_DEFAULTS` | `false` | no | explicitly confirm using default password on public internet (not recommended) |
 

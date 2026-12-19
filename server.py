@@ -379,18 +379,22 @@ def _validate_startup() -> None:
     weak_password = is_admin_password_weak()
 
     if binding_public and weak_password and not ALLOW_INSECURE_PUBLIC_DEFAULTS:
-        msg = (
-            "\n"
-            "=" * 72 + "\n"
-            "FATAL: Refusing to start with default admin password on a public bind.\n"
-            f"  HOST={HOST} (public), DEEPSEEK_ADMIN_PASSWORD is unset or weak.\n"
-            "  Fix one of:\n"
-            "    1. Bind to loopback:  HOST=127.0.0.1 (recommended for dev).\n"
-            "    2. Set a strong password:  DEEPSEEK_ADMIN_PASSWORD=<random>.\n"
-            "    3. Acknowledge risk explicitly:\n"
-            "         ALLOW_INSECURE_PUBLIC_DEFAULTS=true\n"
-            "       (only do this behind a reverse proxy that already enforces auth.)\n"
-            "=" * 72 + "\n"
+        banner = "=" * 72
+        msg = "\n".join(
+            [
+                "",
+                banner,
+                "FATAL: Refusing to start with default admin password on a public bind.",
+                f"  HOST={HOST} (public), DEEPSEEK_ADMIN_PASSWORD is unset or weak.",
+                "  Fix one of:",
+                "    1. Bind to loopback:  HOST=127.0.0.1 (recommended for dev).",
+                "    2. Set a strong password:  DEEPSEEK_ADMIN_PASSWORD=<random>.",
+                "    3. Acknowledge risk explicitly:",
+                "         ALLOW_INSECURE_PUBLIC_DEFAULTS=true",
+                "       (only do this behind a reverse proxy that already enforces auth.)",
+                banner,
+                "",
+            ]
         )
         sys.stderr.write(msg)
         sys.stderr.flush()
