@@ -56,11 +56,13 @@ class StreamSieve:
     )
 
     def __init__(self, parse_fn: Callable | None = None,
-                 max_capture_buffer: int | None = None):
+                 max_capture_buffer: int | None = None,
+                 detect_tools: bool = True):
         self.parse_fn = parse_fn
         self._pending = ""
         self._capture_buf = ""
         self._capturing = False
+        self._detect_tools = bool(detect_tools)
         self._max_capture_buffer = (
             max_capture_buffer if max_capture_buffer is not None
             else MAX_CAPTURE_BUFFER
@@ -69,6 +71,11 @@ class StreamSieve:
     def feed(self, chunk: str) -> list[SieveEvent]:
         events: list[SieveEvent] = []
         if not chunk:
+            return events
+        if not self._detect_tools:
+            # No tools were declared: DSML markers are ordinary prose and
+            # must not be held back waiting for a closing tag.
+            events.append(SieveEvent("text", chunk))
             return events
         if self._capturing:
             self._capture_buf += chunk
@@ -94,6 +101,10 @@ class StreamSieve:
                 self._capturing = False
                 if suffix:
                     events.extend(self._drain_pending())
+            elif self._capture_is_not_tool_markup():
+                events.append(SieveEvent("text", self._capture_buf))
+                self._capture_buf = ""
+                self._capturing = False
             return events
 
         self._pending += chunk
@@ -120,6 +131,10 @@ class StreamSieve:
                 self._capturing = False
                 if suffix:
                     events.extend(self._drain_pending())
+            elif self._capture_is_not_tool_markup():
+                events.append(SieveEvent("text", self._capture_buf))
+                self._capture_buf = ""
+                self._capturing = False
         else:
             safe, hold = self._split_safe(self._pending)
             if safe:
@@ -157,6 +172,10 @@ class StreamSieve:
                     self._capture_buf = ""
                     self._capturing = False
                     # Loop continues with any new pending.
+                elif self._capture_is_not_tool_markup():
+                    events.append(SieveEvent("text", self._capture_buf))
+                    self._capture_buf = ""
+                    self._capturing = False
                 else:
                     break
             else:
@@ -172,6 +191,11 @@ class StreamSieve:
 
     def flush(self) -> list[SieveEvent]:
         events: list[SieveEvent] = []
+        if not self._detect_tools:
+            if self._pending:
+                events.append(SieveEvent("text", self._pending))
+                self._pending = ""
+            return events
         if self._capturing:
             result = self._try_finish_capture()
             if result is not None:
@@ -194,17 +218,65 @@ class StreamSieve:
 
     def _find_tool_start(self, text: str) -> int:
         marker = find_dsml_start(text)
-        text = text.translate(_TAG_SCAN_TRANSLATION)
-        positions = [marker] if marker >= 0 else []
+        folded = text.translate(_TAG_SCAN_TRANSLATION)
+        positions = []
+        if marker >= 0 and self._dsml_marker_may_be_tool(text, marker):
+            positions.append(marker)
         for tag in self._TOOL_STARTS:
-            pos = text.find(tag.lower())
+            pos = folded.find(tag.lower())
             if pos >= 0:
                 positions.append(pos)
         for prefix in self._TOOL_PREFIXES:
-            pos = text.find(prefix.lower())
+            pos = folded.find(prefix.lower())
             if pos >= 0:
                 positions.append(pos)
         return min(positions, default=-1)
+
+    _TOOL_TAG_NAMES = ("tool_calls", "tool_call", "calls", "invoke")
+    _MAX_OPEN_TAG = 256
+
+    def _dsml_marker_may_be_tool(self, text: str, marker: int) -> bool:
+        """True when a DSML marker is, or can still grow into, a tool tag."""
+        rest = text[marker:]
+        folded = rest.translate(_TAG_SCAN_TRANSLATION)
+        # Skip the `<|dsml|` / `|dsml|` prefix if it is already complete.
+        idx = 0
+        if folded.startswith("<"):
+            idx = 1
+        while idx < len(folded) and folded[idx] in "| \t":
+            idx += 1
+        if folded[idx:idx + 4] == "dsml":
+            idx += 4
+            while idx < len(folded) and folded[idx] in "| \t":
+                idx += 1
+        tail = folded[idx:]
+        if not tail:
+            return True
+        for name in self._TOOL_TAG_NAMES:
+            if name.startswith(tail) or tail.startswith(name):
+                return True
+        return False
+
+    def _capture_is_not_tool_markup(self) -> bool:
+        """Release prose that opened with `<|DSML|` but is not a tool call."""
+        buf = self._capture_buf
+        if not buf:
+            return False
+        marker = find_dsml_start(buf)
+        if marker < 0:
+            # Bare <tool_calls> / <invoke ...> captures stay until closed
+            # or the existing size cap fires.
+            if buf.lstrip().lower().startswith(("<tool_calls", "<tool_call", "<calls", "<invoke")):
+                return False
+            return len(buf) > self._MAX_OPEN_TAG
+        if self._dsml_marker_may_be_tool(buf, marker):
+            # Still a possible tool tag. If the opening tag never closes
+            # after a bounded prefix, treat the rest as prose.
+            gt = buf.find(">", marker)
+            if gt == -1 and (len(buf) - marker) > self._MAX_OPEN_TAG:
+                return True
+            return False
+        return True
 
     def _split_safe(self, text: str) -> tuple[str, str]:
         """Return ``(safe, hold)`` such that ``safe + hold == text`` and
@@ -213,6 +285,8 @@ class StreamSieve:
         """
         if not text:
             return "", ""
+        if not self._detect_tools:
+            return text, ""
         # Hold from the EARLIEST '<' or '|' whose tail can still grow into a
         # tag. Looking only at the last special character breaks when the
         # model streams "<|DSML|tool_calls>" in small pieces: with "<|" held,

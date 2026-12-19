@@ -1149,7 +1149,7 @@ async def _anthropic_stream(msg_id: str, prompt: str, tool_names: list[str],
                 thinking_mode=thinking_mode,
             ))) as upstream:
                 async for event in upstream:
-                    if request_log.RECORD_CONTENT:
+                    if request_log.settings()["content"]:
                         completion_parts.append(_anthropic_text_delta(event))
                     yield event
             if ready_out.get("response_message_id") is not None:
@@ -1239,7 +1239,8 @@ def _handle_nonstream(proxy_id: str, prompt: str, tools: list[ToolDef] | None = 
     tool_names = _get_tool_names(tools)
     tool_calls, cleaned = _parse_response_for_tools(content, tool_names)
     visible = cleaned if tool_calls else content
-    total = prompt_tokens + count_text(visible)
+    completion_tokens = count_text(visible) + count_text(thinking)
+    total = prompt_tokens + completion_tokens
 
     if tool_calls:
         return {
@@ -1258,7 +1259,7 @@ def _handle_nonstream(proxy_id: str, prompt: str, tools: list[ToolDef] | None = 
             }],
             "usage": {
                 "prompt_tokens": prompt_tokens,
-                "completion_tokens": count_text(cleaned),
+                "completion_tokens": completion_tokens,
                 "total_tokens": total,
             },
         }
@@ -1287,7 +1288,7 @@ def _handle_nonstream(proxy_id: str, prompt: str, tools: list[ToolDef] | None = 
         }],
         "usage": {
             "prompt_tokens": prompt_tokens,
-            "completion_tokens": count_text(visible),
+            "completion_tokens": completion_tokens,
             "total_tokens": total,
         },
     }
@@ -1321,8 +1322,9 @@ async def _handle_stream(proxy_id: str, prompt: str, tools: list[ToolDef] | None
             def _parse_fn(text):
                 return parse_dsml_tool_calls(text, tool_names)
 
-            sieve = StreamSieve(parse_fn=_parse_fn)
+            sieve = StreamSieve(parse_fn=_parse_fn, detect_tools=bool(tool_names))
             full_buf = ""
+            streamed_text = False
 
             def _record_turn():
                 # Persist the upstream response message id (and the session
@@ -1353,10 +1355,12 @@ async def _handle_stream(proxy_id: str, prompt: str, tools: list[ToolDef] | None
 
                     # Normal text token (str) — feed to sieve
                     full_buf += token
+                    pending_calls = None
                     for evt in sieve.feed(token):
                         if evt.type == "text":
                             if evt.data:
                                 completion_parts.append(evt.data)
+                                streamed_text = True
                                 if not role_sent:
                                     if thinking_mode:
                                         yield _openai_chunk(proxy_id, reasoning_content="")
@@ -1365,18 +1369,21 @@ async def _handle_stream(proxy_id: str, prompt: str, tools: list[ToolDef] | None
                                 else:
                                     yield _openai_chunk(proxy_id, content=evt.data)
                         elif evt.type == "tool_calls":
-                            for chunk in _emit_tool_calls_chunks(evt.data, proxy_id):
-                                yield chunk
-                            _record_turn()
-                            _record((time.time() - t0) * 1000, prompt_tokens=prompt_tokens, completion_tokens=count_text("".join(completion_parts)), content={"reply": "".join(completion_parts)[:4000]})
-                            yield "data: [DONE]\n\n"
-                            return
+                            pending_calls = evt.data
+                    if pending_calls:
+                        for chunk in _emit_tool_calls_chunks(pending_calls, proxy_id):
+                            yield chunk
+                        _record_turn()
+                        _record((time.time() - t0) * 1000, prompt_tokens=prompt_tokens, completion_tokens=count_text("".join(completion_parts)), content={"reply": "".join(completion_parts)[:4000]})
+                        yield "data: [DONE]\n\n"
+                        return
 
             # Flush sieve
             had_tool = False
             for evt in sieve.flush():
                 if evt.type == "text" and evt.data:
                     completion_parts.append(evt.data)
+                    streamed_text = True
                     if not role_sent:
                         if thinking_mode:
                             yield _openai_chunk(proxy_id, reasoning_content="")
@@ -1395,8 +1402,10 @@ async def _handle_stream(proxy_id: str, prompt: str, tools: list[ToolDef] | None
                 yield "data: [DONE]\n\n"
                 return
 
-            # Fallback: parse full buffer
-            if not had_tool and full_buf:
+            # Fallback: parse full buffer only when no prose was already
+            # streamed. A late reparse after the client received text can
+            # emit duplicate/late tool_calls or contradict visible output.
+            if not had_tool and full_buf and not streamed_text:
                 tc_result, _ = parse_dsml_tool_calls(full_buf, tool_names)
                 if tc_result:
                     if not role_sent:

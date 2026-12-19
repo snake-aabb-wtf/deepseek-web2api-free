@@ -59,7 +59,8 @@ class ChatService:
     @classmethod
     def events(cls, acquired, turn, options, tool_names, ready, *, batch_tools=False, on_token=None):
         sieve = StreamSieve(
-            parse_fn=lambda text: parse_dsml_tool_calls(text, tool_names, include_undeclared=True)
+            parse_fn=lambda text: parse_dsml_tool_calls(text, tool_names, include_undeclared=True),
+            detect_tools=bool(tool_names),
         )
         def converted(events):
             for event in events:
