@@ -21,7 +21,7 @@ def report_call(wrapper='calls', bars='｜', value='echo hello', attributes='str
 @pytest.mark.parametrize('bars',['｜','|'])
 def test_report_variant_preserves_command_and_removes_markup(wrapper,bars):
     text=report_call(wrapper,bars)
-    calls,cleaned=parse_dsml_tool_calls(text)
+    calls,cleaned=parse_dsml_tool_calls(text, ['exec_command'])
     assert len(calls)==1 and cleaned==''
     assert calls[0]['function']['name']=='exec_command'
     assert json.loads(calls[0]['function']['arguments'])=={'cmd':'echo hello'}
@@ -29,20 +29,20 @@ def test_report_variant_preserves_command_and_removes_markup(wrapper,bars):
 
 @pytest.mark.parametrize('value',['true','123','null','{"x":1}','  echo hello  ',''])
 def test_explicit_string_attribute_preserves_string_type(value):
-    calls,_=parse_dsml_tool_calls(report_call(value=value))
+    calls,_=parse_dsml_tool_calls(report_call(value=value), ['exec_command'])
     assert json.loads(calls[0]['function']['arguments'])=={'cmd':value}
 
 
 def test_command_cdata_is_not_unicode_normalized_or_interpreted_as_tags():
     value='echo "｜"; echo "<｜DSML｜calls>literal</｜DSML｜calls>"'
-    calls,_=parse_dsml_tool_calls(report_call(value=f'<![CDATA[{value}]]>'))
+    calls,_=parse_dsml_tool_calls(report_call(value=f'<![CDATA[{value}]]>'), ['exec_command'])
     assert json.loads(calls[0]['function']['arguments'])=={'cmd':value}
     visible,streamed=collect(list(report_call(value=f'<![CDATA[{value}]]>')))
     assert visible=='' and json.loads(streamed[0]['function']['arguments'])=={'cmd':value}
 
 
 def collect(chunks):
-    sieve=StreamSieve(parse_fn=parse_dsml_tool_calls)
+    sieve=StreamSieve(parse_fn=lambda text: parse_dsml_tool_calls(text, ['exec_command', 'f']))
     events=[event for chunk in chunks for event in sieve.feed(chunk)]+sieve.flush()
     return ''.join(event.data for event in events if event.type=='text'), [
         call for event in events if event.type=='tool_calls' for call in event.data]
@@ -60,7 +60,7 @@ def test_report_variant_streams_at_every_split_without_markup_leakage():
 def test_wrapper_waits_for_entire_batch_and_preserves_surrounding_text():
     first=report_call().removesuffix('</｜DSML｜calls>')
     second=report_call(value='echo second').removeprefix('<｜DSML｜calls>')
-    sieve=StreamSieve(parse_fn=parse_dsml_tool_calls)
+    sieve=StreamSieve(parse_fn=lambda text: parse_dsml_tool_calls(text, ['exec_command']))
     assert sieve.feed(first)==[]
     events=sieve.feed(second+' after')+sieve.flush()
     calls=[call for event in events if event.type=='tool_calls' for call in event.data]
@@ -81,12 +81,12 @@ def test_case_insensitive_tags_keep_original_unicode_offsets():
 
 def test_non_string_parameters_keep_native_types_and_attribute_order_is_flexible():
     text='<calls><invoke name="f"><parameter string="false" name="count">12</parameter></invoke></calls>'
-    calls,cleaned=parse_dsml_tool_calls(text)
+    calls,cleaned=parse_dsml_tool_calls(text, ['f'])
     assert cleaned=='' and json.loads(calls[0]['function']['arguments'])=={'count':12}
 
 
 def test_attribute_names_remain_case_insensitive():
-    calls,_=parse_dsml_tool_calls(report_call(value='123').replace('name="cmd"','NAME="cmd"').replace('string="true"','STRING="true"'))
+    calls,_=parse_dsml_tool_calls(report_call(value='123').replace('name="cmd"','NAME="cmd"').replace('string="true"','STRING="true"'), ['exec_command'])
     assert json.loads(calls[0]['function']['arguments'])=={'cmd':'123'}
 
 

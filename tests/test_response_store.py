@@ -53,6 +53,21 @@ def test_store_checks_ancestors_evicted_during_insertion():
     put(store, 'a'); put(store, 'b', 'a')
     with pytest.raises(ResponseError): put(store, 'c', 'b')
     with pytest.raises(ResponseError): store.get('caller', 'c')
+    assert store.get('caller', 'a')
+    assert store.get('caller', 'b')
+
+
+def test_failed_put_does_not_evict_other_callers_records():
+    store = ResponseStore(max_records=10, per_caller=1)
+    put(store, 'keep', scope='other', text='other-caller')
+    put(store, 'parent', scope='caller', text='parent')
+    with pytest.raises(ResponseError) as err:
+        put(store, 'child', parent='parent', scope='caller', text='child')
+    assert err.value.status == 409
+    assert store.get('other', 'keep')
+    assert store.get('caller', 'parent')
+    with pytest.raises(ResponseError):
+        store.get('caller', 'child')
 
 
 def test_store_does_not_publish_a_child_over_history_limits():

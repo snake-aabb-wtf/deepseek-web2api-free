@@ -75,6 +75,37 @@ def test_parse_dsml_tool_calls_empty():
     assert cleaned == "nothing here"
 
 
+_UNDECLARED_DSML = (
+    "<|DSML|tool_calls>"
+    '<|DSML|invoke name="get_weather">'
+    '<|DSML|parameter name="city"><![CDATA[Beijing]]></|DSML|parameter>'
+    "</|DSML|invoke>"
+    "</|DSML|tool_calls>"
+)
+
+
+def test_parse_dsml_tool_calls_requires_declared_tools():
+    for names in (None, []):
+        tcs, _ = parse_dsml_tool_calls(_UNDECLARED_DSML, names)
+        assert tcs == []
+    tcs, _ = parse_dsml_tool_calls(
+        '<invoke name="get_weather"><parameter name="city">Beijing</parameter></invoke>',
+        [],
+    )
+    assert tcs == []
+
+
+def test_parse_dsml_tool_calls_filters_undeclared_names():
+    text = (
+        "<tool_calls>"
+        '<invoke name="get_weather"><parameter name="city">Beijing</parameter></invoke>'
+        '<invoke name="drop_table"><parameter name="name">users</parameter></invoke>'
+        "</tool_calls>"
+    )
+    tcs, _ = parse_dsml_tool_calls(text, ["get_weather"])
+    assert [tc["function"]["name"] for tc in tcs] == ["get_weather"]
+
+
 def test_auto_type_booleans():
     assert _auto_type("true") is True
     assert _auto_type("True") is True

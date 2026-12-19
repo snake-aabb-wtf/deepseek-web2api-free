@@ -11,7 +11,7 @@ from tests.test_dsml_variants import report_call,collect
 @pytest.mark.parametrize('bars',['||','｜｜','|||','｜｜｜','|｜|','｜|｜|'])
 def test_repeated_separator_block_end_matches_complete_parser(bars):
     text=report_call(bars=bars)
-    calls,cleaned=parse_dsml_tool_calls(text)
+    calls,cleaned=parse_dsml_tool_calls(text, ['exec_command'])
     assert cleaned=='' and json.loads(calls[0]['function']['arguments'])=={'cmd':'echo hello'}
     assert tool_block_end(text)==len(text)
 
@@ -43,7 +43,7 @@ def test_repeated_separators_inside_cdata_are_literal_and_do_not_end_capture():
 def test_repeated_separator_wrapper_waits_for_complete_batch():
     first=report_call(bars='｜｜').removesuffix('</｜｜DSML｜｜calls>')
     second=report_call(bars='｜｜',value='echo second').removeprefix('<｜｜DSML｜｜calls>')
-    sieve=StreamSieve(parse_fn=parse_dsml_tool_calls)
+    sieve=StreamSieve(parse_fn=lambda text: parse_dsml_tool_calls(text, ['exec_command']))
     assert sieve.feed(first)==[]
     events=sieve.feed(second)
     assert len(events)==1 and events[0].type=='tool_calls' and len(events[0].data)==2
@@ -52,7 +52,7 @@ def test_repeated_separator_wrapper_waits_for_complete_batch():
 
 def test_repeated_incomplete_prefix_respects_buffer_limit_without_losing_text():
     text='<'+('｜'*100)+' DSM'
-    sieve=StreamSieve(parse_fn=parse_dsml_tool_calls,max_capture_buffer=32)
+    sieve=StreamSieve(parse_fn=lambda text: parse_dsml_tool_calls(text, ['exec_command']),max_capture_buffer=32)
     events=[]
     for character in text:
         events.extend(sieve.feed(character))

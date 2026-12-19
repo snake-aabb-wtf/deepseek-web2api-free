@@ -124,12 +124,27 @@ def extract_cdata(text: str) -> str:
 
 
 def parse_dsml_tool_calls(text: str, tool_names: list[str] | None = None) -> tuple[list[dict], str]:
-    """从文本中解析 DSML 工具调用，返回 (tool_calls, cleaned_text)"""
+    """从文本中解析 DSML 工具调用，返回 (tool_calls, cleaned_text)
+
+    ``tool_names`` is the client-declared allowlist. ``None`` or an empty
+    list means no tools were offered, so DSML / ``<invoke>`` snippets stay
+    ordinary text. When names are provided, only those declared tools are
+    accepted as tool calls.
+    """
     if not text:
         return [], text
 
     normalized = strip_dsml_markup(text)
     tool_calls = []
+    allowed = {name.strip() for name in (tool_names or []) if isinstance(name, str) and name.strip()}
+
+    def _accept(name: str, inner: str) -> None:
+        cleaned_name = name.strip()
+        if cleaned_name not in allowed:
+            return
+        tc = _format_tool_call(cleaned_name, _parse_parameters(inner))
+        if tc:
+            tool_calls.append(tc)
 
     # Wrapper aliases have already been normalized to tool_calls.
     blocks = re.findall(r"<tool_calls>" + _CONTENTS + r"</tool_calls>",
@@ -142,18 +157,14 @@ def parse_dsml_tool_calls(text: str, tool_names: list[str] | None = None) -> tup
             normalized, re.DOTALL | re.IGNORECASE
         )
         for name, inner in invoke_bare:
-            tc = _format_tool_call(name.strip(), _parse_parameters(inner))
-            if tc:
-                tool_calls.append(tc)
+            _accept(name, inner)
 
     for block_text in blocks:
         for name, inner in re.findall(
             r"<invoke\s+name=[\"']([^\"']+)[\"']>" + _CONTENTS + r"</invoke>",
             block_text, re.DOTALL | re.IGNORECASE
         ):
-            tc = _format_tool_call(name.strip(), _parse_parameters(inner))
-            if tc:
-                tool_calls.append(tc)
+            _accept(name, inner)
 
     cleaned = _clean_dsml_text(normalized)
     return tool_calls, cleaned

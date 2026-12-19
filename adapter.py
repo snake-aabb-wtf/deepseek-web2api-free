@@ -39,6 +39,24 @@ from session_registry import REGISTRY
 
 log = get_logger("adapter")
 
+
+def _close_quietly(obj) -> None:
+    close = getattr(obj, "close", None) if obj is not None else None
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
+
+
+def _is_real_stream_chunk(token) -> bool:
+    """True for non-empty content or thinking tokens yielded to callers."""
+    if isinstance(token, str):
+        return bool(token)
+    if isinstance(token, dict) and token.get("__type") == "thinking":
+        return bool(token.get("content"))
+    return False
+
 BASE_URL = "https://chat.deepseek.com"
 IMPERSONATE = os.environ.get("DEEPSEEK_IMPERSONATE", "chrome131")
 try:
@@ -348,6 +366,10 @@ class DeepSeekAdapter:
         }
         from deepseek_files import DeepSeekFilesClient
         self.files = DeepSeekFilesClient(self._client, self._pow_headers, self._base_headers)
+
+    def close(self) -> None:
+        """Release the adapter's curl_cffi session."""
+        _close_quietly(self._client)
 
     def set_session_created_callback(self, callback) -> None:
         """Notify the current request when this adapter creates a session.
@@ -710,24 +732,40 @@ class DeepSeekAdapter:
         # dirty by a previously streamed call (iter_lines abandoned on the
         # FINISHED status) could otherwise be reused here and return an
         # empty body. The extra TLS handshake is negligible for non-stream.
+        owned_client = None
+        resp = None
         if stream:
             client = self._client
         else:
-            client = cffi_requests.Session(
+            owned_client = cffi_requests.Session(
                 impersonate=self.impersonate,
                 timeout=120,
                 proxies={"all": self.proxy} if self.proxy else None,
             )
-        resp = client.post(
-            f"{BASE_URL}/api/v0/chat/completion",
-            json=body,
-            headers=headers,
-        )
-        kind = self._detect_waf_challenge(resp.status_code, resp.headers)
-        if kind:
-            raise WAFChallengeError(kind, resp.status_code, resp.text)
-        resp.raise_for_status()
-        return resp
+            client = owned_client
+        try:
+            resp = client.post(
+                f"{BASE_URL}/api/v0/chat/completion",
+                json=body,
+                headers=headers,
+            )
+            kind = self._detect_waf_challenge(resp.status_code, resp.headers)
+            if kind:
+                raise WAFChallengeError(kind, resp.status_code, resp.text)
+            resp.raise_for_status()
+            if owned_client is not None:
+                # Caller must close the response; that also closes this session.
+                try:
+                    resp._ds_owned_session = owned_client
+                except Exception:
+                    pass
+                owned_client = None
+            return resp
+        except Exception:
+            _close_quietly(resp)
+            raise
+        finally:
+            _close_quietly(owned_client)
 
     def chat(self, session_id: str, prompt: str, model_type: str | None = None,
              thinking_enabled: bool = False, search_enabled: bool = False,
@@ -806,6 +844,15 @@ class DeepSeekAdapter:
                                      thinking_enabled=thinking_enabled,
                                      search_enabled=search_enabled,
                                      parent_message_id=parent_message_id, ref_file_ids=ref_file_ids)
+        try:
+            return self._parse_nonstream_response(resp, session_id, ready_out)
+        finally:
+            owned = getattr(resp, "_ds_owned_session", None)
+            _close_quietly(resp)
+            _close_quietly(owned)
+
+    def _parse_nonstream_response(self, resp, session_id: str,
+                                  ready_out: dict | None = None) -> tuple[str, str]:
         if not resp.text or not resp.text.strip():
             raise UpstreamEmptyError("upstream returned empty response body")
 
@@ -968,6 +1015,7 @@ class DeepSeekAdapter:
         """
         for attempt in range(1, max(len(RATE_LIMIT_RETRY_DELAYS), 1) + 2):
             yielded = False
+            pending: list = []
             try:
                 for token in self._chat_stream_once(
                         session_id, prompt, model_type=model_type,
@@ -975,13 +1023,27 @@ class DeepSeekAdapter:
                         search_enabled=search_enabled,
                         parent_message_id=parent_message_id,
                         ready_out=ready_out, ref_file_ids=ref_file_ids):
-                    yielded = True
-                    yield token
+                    if _is_real_stream_chunk(token):
+                        if not yielded:
+                            for item in pending:
+                                yield item
+                            pending.clear()
+                            yielded = True
+                        yield token
+                    elif yielded:
+                        yield token
+                    else:
+                        # Hold status / empty chunks until real content
+                        # arrives so a retry cannot splice a second answer
+                        # after the caller has already seen FINISHED.
+                        pending.append(token)
             except UserMutedError:
                 # Account-level penalty: persists until mute_until — surface
                 # immediately, no backoff retry.
                 raise
             except RateLimitError:
+                if yielded:
+                    raise
                 idx = attempt - 1
                 if idx >= len(RATE_LIMIT_RETRY_DELAYS):
                     raise
@@ -990,10 +1052,12 @@ class DeepSeekAdapter:
                             extra={"attempt": attempt, "delay": delay})
                 time.sleep(delay)
             except UpstreamEmptyError:
-                if attempt > 1:
+                if yielded or attempt > 1:
                     raise
             else:
                 if yielded:
+                    for item in pending:
+                        yield item
                     return
                 log.warning("upstream_empty_retry_stream")
             if attempt > max(len(RATE_LIMIT_RETRY_DELAYS), 1):

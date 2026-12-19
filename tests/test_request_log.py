@@ -65,6 +65,36 @@ def test_blank_email_keeps_account_id_when_detail_off(monkeypatch):
         request_log._current.reset(token)
 
 
+def test_trim_resets_write_count_and_rewrites_atomically(monkeypatch, tmp_path):
+    token = _isolate(monkeypatch, detail=True)
+    data_dir = tmp_path / "data"
+    path = data_dir / "request_history.jsonl"
+    data_dir.mkdir()
+    path.write_text("".join('{"model":"old-%d"}\n' % i for i in range(4)), encoding="utf-8")
+    monkeypatch.setattr(request_log, "_path", str(path))
+    monkeypatch.setattr(request_log, "MAX_FILE_LINES", 3)
+    monkeypatch.setattr(request_log, "_write_count", 2)
+    try:
+        request_log.begin({"model": "new"})
+        request_log.finish(success=True)
+        assert request_log._write_count == 0
+        lines = path.read_text(encoding="utf-8").strip().splitlines()
+        assert len(lines) == 3
+        assert '"model": "new"' in lines[-1] or '"model":"new"' in lines[-1]
+        assert oct(path.stat().st_mode & 0o777) == "0o600"
+
+        request_log.begin({"model": "after-trim"})
+        request_log.finish(success=True)
+        # After a trim, the next write must not immediately trim again.
+        assert request_log._write_count == 1
+        lines = path.read_text(encoding="utf-8").strip().splitlines()
+        assert len(lines) == 4
+        leftovers = list(data_dir.glob(".request_history.jsonl.*"))
+        assert leftovers == []
+    finally:
+        request_log._current.reset(token)
+
+
 def test_detail_on_still_records_ip_and_tokens(monkeypatch):
     token = _isolate(monkeypatch, detail=True, content=False)
     try:

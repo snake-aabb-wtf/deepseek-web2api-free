@@ -113,3 +113,52 @@ def test_anthropic_nonstream_preserves_only_intended_visible_text(upstream,conte
     with TestClient(server.app) as http: result=post(http,'messages',False).json()
     assert ''.join(item['text'] for item in result['content'] if item['type']=='text')==expected
     assert result['content'][0]=={'type':'thinking','thinking':'thinking'}
+
+
+@pytest.mark.parametrize('protocol',['responses','messages','chat'])
+@pytest.mark.parametrize('stream',[False,True])
+def test_undeclared_tools_do_not_turn_dsml_into_tool_calls(upstream,protocol,stream):
+    upstream.state.text=report_call()
+    payload={'model':'deepseek-chat','stream':stream}
+    if protocol=='responses':
+        payload['input']='run command'
+        path='responses'
+    else:
+        payload['messages']=[{'role':'user','content':'run command'}]
+        if protocol=='messages':
+            payload['max_tokens']=1024
+            path='messages'
+        else:
+            path='chat/completions'
+    with TestClient(server.app) as http:
+        response=http.post('/v1/'+path,json=payload)
+    assert response.status_code==200, response.text
+    if protocol=='responses':
+        rows=events(response) if stream else []
+        result=rows[-1]['response'] if stream else response.json()
+        assert not any(item['type']=='function_call' for item in result['output'])
+        visible=''.join(part['text'] for item in result['output'] if item['type']=='message' for part in item['content'])
+    elif protocol=='messages':
+        if stream:
+            rows=events(response)
+            assert not any(row['type']=='content_block_start' and row['content_block']['type']=='tool_use' for row in rows)
+            assert not any(row['type']=='message_delta' and row['delta'].get('stop_reason')=='tool_use' for row in rows)
+            visible=''.join(row['delta']['text'] for row in rows if row['type']=='content_block_delta' and row['delta']['type']=='text_delta')
+        else:
+            result=response.json()
+            assert not any(item['type']=='tool_use' for item in result['content'])
+            assert result['stop_reason']!='tool_use'
+            visible=''.join(item['text'] for item in result['content'] if item['type']=='text')
+    else:
+        if stream:
+            choices=[row['choices'][0] for row in events(response)]
+            deltas=[choice['delta'] for choice in choices]
+            assert not any(delta.get('tool_calls') for delta in deltas)
+            assert choices[-1]['finish_reason']!='tool_calls'
+            visible=''.join(delta.get('content') or '' for delta in deltas)
+        else:
+            choice=response.json()['choices'][0]
+            assert not choice['message'].get('tool_calls')
+            assert choice['finish_reason']!='tool_calls'
+            visible=choice['message']['content'] or ''
+    assert 'exec_command' in visible or 'DSML' in visible or 'invoke' in visible
