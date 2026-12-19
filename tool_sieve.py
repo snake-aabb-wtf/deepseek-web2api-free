@@ -14,7 +14,7 @@ import os
 from dataclasses import dataclass
 from typing import Any, Callable
 from env_boot import load_project_env
-from tool_dsml import tool_block_end, find_dsml_start, dsml_prefix_tail
+from tool_dsml import tool_block_end, find_dsml_start, find_dsml_span, dsml_prefix_tail
 
 load_project_env()
 
@@ -109,7 +109,9 @@ class StreamSieve:
                 if suffix:
                     events.extend(self._drain_pending())
             elif self._capture_is_not_tool_markup():
-                events.extend(self._reprocess_non_tool_capture())
+                events.extend(self._emit_rejected_capture_prefix())
+                if self._pending:
+                    events.extend(self._drain_pending())
             return events
 
         self._pending += chunk
@@ -137,7 +139,9 @@ class StreamSieve:
                 if suffix:
                     events.extend(self._drain_pending())
             elif self._capture_is_not_tool_markup():
-                events.extend(self._reprocess_non_tool_capture())
+                events.extend(self._emit_rejected_capture_prefix())
+                if self._pending:
+                    events.extend(self._drain_pending())
         else:
             safe, hold = self._split_safe(self._pending)
             if safe:
@@ -176,7 +180,9 @@ class StreamSieve:
                     self._capturing = False
                     # Loop continues with any new pending.
                 elif self._capture_is_not_tool_markup():
-                    events.extend(self._reprocess_non_tool_capture())
+                    # Emit the rejected prefix and keep draining the shorter
+                    # remainder. Never re-feed the same capture at index 0.
+                    events.extend(self._emit_rejected_capture_prefix())
                 else:
                     break
             else:
@@ -241,13 +247,32 @@ class StreamSieve:
                 positions.append(pos)
         return min(positions, default=-1)
 
-    def _reprocess_non_tool_capture(self) -> list[SieveEvent]:
-        """Drop a false capture and rescan, so a later tool call is not lost."""
+    def _emit_rejected_capture_prefix(self) -> list[SieveEvent]:
+        """Release a rejected capture prefix as text and keep the remainder.
+
+        The remainder is strictly shorter than the rejected capture, so a later
+        rescan cannot loop on the same prefix.
+        """
         captured = self._capture_buf
         self._capture_buf = ""
         self._capturing = False
-        self._pending = captured + self._pending
-        return self._drain_pending()
+        skip = self._rejected_prefix_length(captured)
+        events: list[SieveEvent] = []
+        if skip:
+            events.append(SieveEvent("text", captured[:skip]))
+        remainder = captured[skip:]
+        if remainder or self._pending:
+            self._pending = remainder + self._pending
+        return events
+
+    def _rejected_prefix_length(self, buf: str) -> int:
+        """How many leading characters of a rejected capture to emit as text."""
+        if not buf:
+            return 0
+        span = find_dsml_span(buf)
+        if span is not None and span[0] == 0:
+            return max(1, span[1])
+        return 1
 
     _TOOL_TAG_NAMES = ("tool_calls", "tool_call", "calls", "invoke")
     _MAX_OPEN_TAG = 256
@@ -279,12 +304,13 @@ class StreamSieve:
         buf = self._capture_buf
         if not buf:
             return False
+        # Bare <tool_calls> / <invoke ...> captures stay until closed or the
+        # existing size cap fires. Inner <|DSML| markers belong to that open
+        # wrapper and must not be treated as a new capture start.
+        if buf.lstrip().lower().startswith(("<tool_calls", "<tool_call", "<calls", "<invoke")):
+            return False
         marker = find_dsml_start(buf)
         if marker < 0:
-            # Bare <tool_calls> / <invoke ...> captures stay until closed
-            # or the existing size cap fires.
-            if buf.lstrip().lower().startswith(("<tool_calls", "<tool_call", "<calls", "<invoke")):
-                return False
             return len(buf) > self._MAX_OPEN_TAG
         if self._dsml_marker_may_be_tool(buf, marker):
             # Still a possible tool tag. If the opening tag never closes

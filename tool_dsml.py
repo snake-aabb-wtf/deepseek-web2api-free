@@ -44,6 +44,14 @@ def find_dsml_start(text: str) -> int:
     return match.start() if match else -1
 
 
+def find_dsml_span(text: str) -> tuple[int, int] | None:
+    """Return ``(start, end)`` of the first complete DSML marker, if any."""
+    match = _DSML_START.search(text)
+    if not match:
+        return None
+    return match.start(), match.end()
+
+
 def dsml_prefix_tail(text: str) -> int | None:
     """Original offset of an incomplete marker that a later chunk can finish."""
     for candidate in _PREFIX_CANDIDATES.finditer(text):
@@ -99,7 +107,7 @@ def strip_dsml_markup(text: str) -> str:
         dsml = False
         while j < len(rest):
             ch = rest[j]
-            if ch in ('|', '｜', ' ', '\t', '\r', '\n'):
+            if ch in ('|', '｜', ' ', '\t', '\r', '\n', '\f', '\v'):
                 j += 1
                 if ch in ('|', '｜'):
                     dsml = True

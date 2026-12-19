@@ -17,7 +17,7 @@ from tests.test_adapter import _FakeResp, _adapter
 from tests.test_nonstream_reasoning import _run
 from tests.test_responses_api import backend
 from token_counter import count_text
-from tool_dsml import _cdata, extract_cdata, parse_dsml_tool_calls
+from tool_dsml import _cdata, extract_cdata, parse_dsml_tool_calls, strip_dsml_markup
 from tool_sieve import StreamSieve, has_declared_tools
 
 
@@ -342,6 +342,95 @@ def test_stream_skips_non_string_v_payloads(monkeypatch):
     assert "ok" in tokens
     assert all(isinstance(token, (str, dict)) for token in tokens)
     assert ["nope"] not in tokens
+
+
+_RECURSION_TRIGGER_A = (
+    "<|DSML|tool_calls " + "x" * 300,
+    '<|DSML|invoke name="get_weather" ' + "y" * 300,
+    "<|DSML|" + " " * 260,
+)
+_RECURSION_TRIGGER_B = (
+    '<tool_calls><|DSML|parameter name="x">1',
+    "<tool_calls><![CDATA[<|DSML|foo]]>",
+)
+_RECURSION_PAYLOADS = _RECURSION_TRIGGER_A + _RECURSION_TRIGGER_B
+
+
+@pytest.mark.parametrize("payload", _RECURSION_PAYLOADS)
+def test_sieve_does_not_recurse_on_rejected_or_bare_captures(payload):
+    sieve = StreamSieve(
+        parse_fn=lambda text: parse_dsml_tool_calls(text, ["get_weather"]),
+        detect_tools=True,
+    )
+    text, calls, _ = _collect(sieve, [payload])
+    assert calls == []
+    assert text == payload
+
+
+@pytest.mark.parametrize("payload", _RECURSION_PAYLOADS)
+def test_openai_stream_returns_rejected_dsml_as_text(backend, monkeypatch, payload):
+    backend.state.text = payload
+    monkeypatch.setattr(server, "_acquire", lambda **kwargs: server._acquire_response(None))
+    with TestClient(server.app) as http:
+        response = http.post("/v1/chat/completions", json={
+            "model": "deepseek-chat",
+            "stream": True,
+            "messages": [{"role": "user", "content": "weather"}],
+            "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {}}}],
+        })
+    assert response.status_code == 200, response.text
+    assert "openai_stream_failed" not in response.text
+    visible = "".join(
+        json.loads(line[6:])["choices"][0]["delta"].get("content") or ""
+        for line in response.text.splitlines()
+        if line.startswith("data: ") and line != "data: [DONE]"
+        and "choices" in line
+    )
+    assert visible == payload
+
+
+@pytest.mark.parametrize("payload", _RECURSION_PAYLOADS)
+def test_anthropic_stream_returns_rejected_dsml_as_text(payload):
+    frames = list(stream_response("msg_1", "deepseek-chat", [payload], ["get_weather"]))
+    visible = "".join(
+        json.loads(line[6:])["delta"]["text"]
+        for frame in frames
+        for line in frame.splitlines()
+        if line.startswith("data: ") and '"text_delta"' in line
+    )
+    assert visible == payload
+    assert frames[-1].startswith("event: message_stop")
+
+
+@pytest.mark.parametrize("payload", _RECURSION_PAYLOADS)
+def test_responses_stream_returns_rejected_dsml_as_text(backend, monkeypatch, payload):
+    backend.state.text = payload
+    monkeypatch.setattr(server, "_acquire", lambda **kwargs: server._acquire_response(None))
+    with TestClient(server.app) as http:
+        response = http.post("/v1/responses", json={
+            "model": "deepseek-chat",
+            "stream": True,
+            "input": "weather",
+            "tools": [{
+                "type": "function",
+                "name": "get_weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+            }],
+        })
+    assert response.status_code == 200, response.text
+    assert "response.failed" not in response.text
+    assert "response.completed" in response.text
+    visible = "".join(
+        json.loads(line[6:]).get("delta") or ""
+        for line in response.text.splitlines()
+        if line.startswith("data: ") and '"response.output_text.delta"' in line
+    )
+    assert visible == payload
+
+
+def test_strip_dsml_markup_skips_form_feed_and_vertical_tab():
+    raw = "<|\fDSML\v|tool_calls>x</|\fDSML\v|tool_calls>"
+    assert strip_dsml_markup(raw) == "<tool_calls>x</tool_calls>"
 
 
 def test_openai_stream_emits_surrounding_text_before_tool_calls(backend, monkeypatch):
