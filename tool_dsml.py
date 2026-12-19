@@ -27,12 +27,29 @@ _CONTENTS = r'((?:<!\[CDATA\[.*?\]\]>|(?!<!\[CDATA\[).)*?)'
 _TAG_TOKENS = re.compile(
     r'<!\[CDATA\[.*?(?:\]\]>|$)|<(/?)(?:' + _DSML_PREFIX + r'\s*)?'
     r'(tool_calls|tool_call|calls|invoke)\b[^>]*>', re.DOTALL | re.IGNORECASE)
+# Shared <invoke> matcher: optional extra attributes, either quote style,
+# and whitespace around '='. Used by both wrapper and bare-invoke parsing.
+_INVOKE_BLOCK = re.compile(
+    r"<invoke\b([^>]*)>" + _CONTENTS + r"</invoke>",
+    re.DOTALL | re.IGNORECASE,
+)
+_ATTR_PAIR = re.compile(
+    r'''([^\s=<>/]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))'''
+)
 
 
 def find_dsml_start(text: str) -> int:
     """Find a complete DSML marker using the same separators as block closure."""
     match = _DSML_START.search(text)
     return match.start() if match else -1
+
+
+def find_dsml_span(text: str) -> tuple[int, int] | None:
+    """Return ``(start, end)`` of the first complete DSML marker, if any."""
+    match = _DSML_START.search(text)
+    if not match:
+        return None
+    return match.start(), match.end()
 
 
 def dsml_prefix_tail(text: str) -> int | None:
@@ -90,7 +107,7 @@ def strip_dsml_markup(text: str) -> str:
         dsml = False
         while j < len(rest):
             ch = rest[j]
-            if ch in ('|', '｜', ' ', '\t', '\r', '\n'):
+            if ch in ('|', '｜', ' ', '\t', '\r', '\n', '\f', '\v'):
                 j += 1
                 if ch in ('|', '｜'):
                     dsml = True
@@ -115,12 +132,56 @@ def strip_dsml_markup(text: str) -> str:
     return ''.join(parts)
 
 
+def _attr_map(attr_text: str) -> dict[str, str]:
+    attrs = {}
+    for match in _ATTR_PAIR.finditer(attr_text or ""):
+        value = match.group(2)
+        if value is None:
+            value = match.group(3)
+        if value is None:
+            value = match.group(4) or ""
+        attrs[match.group(1).lower()] = value
+    return attrs
+
+
+def _invoke_name(attr_text: str) -> str:
+    return _attr_map(attr_text).get("name", "").strip()
+
+
 def extract_cdata(text: str) -> str:
-    text = text.strip()
-    if text.startswith(_CDATA_OPEN) and text.endswith(_CDATA_CLOSE):
-        inner = text[len(_CDATA_OPEN):-len(_CDATA_CLOSE)]
-        return inner
-    return text
+    """Decode one or more CDATA sections, including the split `]]>` escape.
+
+    XML represents a literal ``]]>`` inside CDATA as ``]]]]><![CDATA[>``.
+    Stripping only the outer wrappers leaves that split intact and corrupts
+    the original value, so consecutive sections are concatenated instead.
+    """
+    raw = text.strip()
+    if _CDATA_OPEN not in raw:
+        return text
+    parts: list[str] = []
+    i, n = 0, len(raw)
+    found = False
+    while i < n:
+        start = raw.find(_CDATA_OPEN, i)
+        if start == -1:
+            if found:
+                parts.append(raw[i:])
+            break
+        if not found and raw[:start].strip():
+            return text
+        if start > i:
+            parts.append(raw[i:start])
+        found = True
+        start += len(_CDATA_OPEN)
+        close = raw.find(_CDATA_CLOSE, start)
+        if close == -1:
+            parts.append(raw[start:])
+            break
+        parts.append(raw[start:close])
+        i = close + len(_CDATA_CLOSE)
+    if not found:
+        return text
+    return "".join(parts)
 
 
 def parse_dsml_tool_calls(
@@ -160,21 +221,18 @@ def parse_dsml_tool_calls(
     blocks = re.findall(r"<tool_calls>" + _CONTENTS + r"</tool_calls>",
                         normalized, re.DOTALL | re.IGNORECASE)
 
+    def _accept_invokes(source: str) -> None:
+        for attrs, inner in _INVOKE_BLOCK.findall(source):
+            name = _invoke_name(attrs)
+            if name:
+                _accept(name, inner)
+
     if not blocks:
         # 裸 <invoke> 无外层 wrapper
-        invoke_bare = re.findall(
-            r"<invoke\s+name=[\"']([^\"']+)[\"']>" + _CONTENTS + r"</invoke>",
-            normalized, re.DOTALL | re.IGNORECASE
-        )
-        for name, inner in invoke_bare:
-            _accept(name, inner)
+        _accept_invokes(normalized)
 
     for block_text in blocks:
-        for name, inner in re.findall(
-            r"<invoke\s+name=[\"']([^\"']+)[\"']>" + _CONTENTS + r"</invoke>",
-            block_text, re.DOTALL | re.IGNORECASE
-        ):
-            _accept(name, inner)
+        _accept_invokes(block_text)
 
     if not tool_calls:
         return [], text
@@ -188,8 +246,7 @@ def _parse_parameters(inner_text: str) -> dict:
         r"<parameter\b([^>]*)>" + _CONTENTS + r"</parameter>",
         inner_text, re.DOTALL | re.IGNORECASE
     ):
-        attributes = {name.lower(): value for name, value in
-            re.findall(r'''([\w]+)\s*=\s*["']([^"']*)["']''', m.group(1))}
+        attributes = _attr_map(m.group(1))
         key = attributes.get('name', '').strip()
         if not key: continue
         raw = m.group(2)
@@ -231,7 +288,12 @@ def _clean_dsml_text(text: str) -> str:
     text = re.sub(r"<tool_calls>" + _CONTENTS + r"</tool_calls>", "", text, flags=re.DOTALL | re.IGNORECASE)
     text = re.sub(r"<invoke[^>]*>" + _CONTENTS + r"</invoke>", "", text, flags=re.DOTALL | re.IGNORECASE)
     text = re.sub(r"<parameter[^>]*>" + _CONTENTS + r"</parameter>", "", text, flags=re.DOTALL | re.IGNORECASE)
-    text = re.sub(r"<!\[CDATA\[.*?\]\]>", "", text, flags=re.DOTALL)
+    text = re.sub(
+        r"(?:<!\[CDATA\[.*?\]\]>)+",
+        "",
+        text,
+        flags=re.DOTALL,
+    )
     text = re.sub(r"\[citation:\d+\]", "", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()

@@ -142,7 +142,11 @@ def _mute_msg(raw) -> str | None:
     biz_code = d.get("biz_code")
     if biz_code is None:
         return None
-    if int(biz_code) == 5 or "mute" in biz_msg.lower():
+    try:
+        muted_code = int(biz_code) == 5
+    except (TypeError, ValueError):
+        muted_code = False
+    if muted_code or "mute" in biz_msg.lower():
         until = ""
         bd = d.get("biz_data")
         if isinstance(bd, dict) and bd.get("mute_until"):
@@ -633,6 +637,10 @@ class DeepSeekAdapter:
         events = []
         current_event = ""
         for line in text.split("\n"):
+            if not line.strip():
+                # SSE event boundary: a blank line ends the current frame.
+                current_event = ""
+                continue
             if line.startswith("event: "):
                 current_event = line[7:]
             elif line.startswith("data: "):
@@ -922,23 +930,25 @@ class DeepSeekAdapter:
                     ft = fragments[0].get('type', '')
                     frag_type = 'thinking' if ft == 'THINK' else 'content'
                     fc = fragments[0].get('content', '')
-                    if fc:
+                    if isinstance(fc, str) and fc:
                         (thinking_parts if frag_type == 'thinking' else content_parts).append(fc)
                 continue
 
             # Expert mode: fragment content append
             if p == "response/fragments/-1/content" and o == "APPEND":
-                if frag_type == 'thinking':
-                    thinking_parts.append(v)
-                else:
-                    content_parts.append(v)
+                if isinstance(v, str) and v:
+                    if frag_type == 'thinking':
+                        thinking_parts.append(v)
+                    else:
+                        content_parts.append(v)
                 continue
             if p == "response/fragments/-1/content" and not o:
                 # Frag content without o (happens after fragment switch)
-                if frag_type == 'thinking':
-                    thinking_parts.append(v)
-                else:
-                    content_parts.append(v)
+                if isinstance(v, str) and v:
+                    if frag_type == 'thinking':
+                        thinking_parts.append(v)
+                    else:
+                        content_parts.append(v)
                 continue
 
             # Expert mode: fragment switch
@@ -956,14 +966,15 @@ class DeepSeekAdapter:
                     # content="2" and there is no follow-up content token).
                     # Without this the non-stream path returned an empty answer.
                     seed = frag.get('content', '')
-                    if seed:
+                    if isinstance(seed, str) and seed:
                         (thinking_parts if frag_type == 'thinking'
                          else content_parts).append(seed)
                 continue
 
             # Normal mode
             if p == "response/content" and o == "APPEND":
-                content_parts.append(v)
+                if isinstance(v, str) and v:
+                    content_parts.append(v)
                 continue
 
             # Plain token event — belongs to current fragment or normal mode
@@ -1126,6 +1137,9 @@ class DeepSeekAdapter:
                         continue
                 line = line.rstrip()
                 if not line:
+                    # SSE dispatches an event on a blank line; the next frame
+                    # must not inherit this frame's `event:` field.
+                    current_event = ""
                     continue
                 if line.startswith("event: "):
                     current_event = line[7:]
@@ -1133,10 +1147,12 @@ class DeepSeekAdapter:
                 if line.startswith("data: "):
                     data_str = line[6:]
                     if not data_str:
+                        current_event = ""
                         continue
                     try:
                         data = json.loads(data_str)
                     except json.JSONDecodeError:
+                        current_event = ""
                         continue
                 else:
                     # Plain JSON body (non-SSE) — e.g. the account-mute
@@ -1146,6 +1162,8 @@ class DeepSeekAdapter:
                         data = json.loads(line)
                     except json.JSONDecodeError:
                         continue
+                frame_event = current_event
+                current_event = ""
                 if not isinstance(data, dict):
                     continue
 
@@ -1175,12 +1193,12 @@ class DeepSeekAdapter:
                 if err is None and isinstance(v, dict) \
                         and str(v.get("type", "")).lower() == "error":
                     err = v
-                if current_event == "toast" and err is not None:
+                if frame_event == "toast" and err is not None:
                     raise RuntimeError(
                         f"upstream_toast_error: {err.get('content') or err.get('msg') or ''} "
                         f"({err.get('finish_reason') or 'upstream_toast_error'})"
                     )
-                if current_event == "hint" and err is not None:
+                if frame_event == "hint" and err is not None:
                     self._raise_hint_error(
                         err.get("content") or err.get("msg") or "",
                         err.get("finish_reason") or "upstream_hint_error",
@@ -1189,7 +1207,7 @@ class DeepSeekAdapter:
                 # Multi-turn parent chain: record the upstream response
                 # message id from the `event: ready` frame so the caller can
                 # cache and re-send it as parent_message_id next turn.
-                if ready_out is not None and current_event == "ready":
+                if ready_out is not None and frame_event == "ready":
                     if isinstance(data.get("response_message_id"), int):
                         ready_out["response_message_id"] = data["response_message_id"]
                         ready_out["session_id"] = session_id
@@ -1209,7 +1227,7 @@ class DeepSeekAdapter:
                         ft = fragments[0].get('type', '')
                         frag_type = 'thinking' if ft == 'THINK' else 'content'
                         fc = fragments[0].get('content', '')
-                        if fc:
+                        if isinstance(fc, str) and fc:
                             if frag_type == 'thinking':
                                 yield {"__type": "thinking", "content": fc}
                             else:
@@ -1217,27 +1235,25 @@ class DeepSeekAdapter:
                     else:
                         frag_type = 'content'
                         content = resp_data.get('content', '')
-                        if content:
+                        if isinstance(content, str) and content:
                             yield content
                     continue
 
                 # Fragment content append (expert mode)
                 if p == "response/fragments/-1/content" and o == "APPEND":
-                    if frag_type == 'thinking':
-                        if v:
+                    if isinstance(v, str) and v:
+                        if frag_type == 'thinking':
                             yield {"__type": "thinking", "content": v}
-                    else:
-                        if v:
+                        else:
                             yield v
                     continue
 
                 # Fragment content without o (after fragment switch in batched responses)
                 if p == "response/fragments/-1/content" and not o:
-                    if frag_type == 'thinking':
-                        if v:
+                    if isinstance(v, str) and v:
+                        if frag_type == 'thinking':
                             yield {"__type": "thinking", "content": v}
-                    else:
-                        if v:
+                        else:
                             yield v
                     continue
 
@@ -1252,7 +1268,7 @@ class DeepSeekAdapter:
                         # Short answers may be entirely in the new fragment,
                         # with no subsequent content token (same as non-stream).
                         seed = v[0].get('content', '')
-                        if seed:
+                        if isinstance(seed, str) and seed:
                             if frag_type == 'thinking':
                                 yield {"__type": "thinking", "content": seed}
                             else:
@@ -1261,7 +1277,8 @@ class DeepSeekAdapter:
 
                 # Normal mode content
                 if p == "response/content" and o == "APPEND":
-                    yield v
+                    if isinstance(v, str) and v:
+                        yield v
                     continue
 
                 # Plain token event

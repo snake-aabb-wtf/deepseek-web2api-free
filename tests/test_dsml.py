@@ -1,4 +1,5 @@
 """Unit tests for tool_dsml parser/builder."""
+import json
 import pytest
 
 from tool_dsml import (
@@ -186,16 +187,11 @@ def test_parse_dsml_tool_calls_handles_cdata_escapes():
     text = (
         "<tool_calls>"
         '<invoke name="f">'
-        '<parameter name="x"><![CDATA[a]]>b]]></parameter>'
+        '<parameter name="x"><![CDATA[a]]]]><![CDATA[>b]]></parameter>'
         "</invoke>"
         "</tool_calls>"
     )
     tcs, _ = parse_dsml_tool_calls(text, ["f"])
     assert len(tcs) == 1
-    # CDATA escaping produces `a]]>b` literally in the source (the model
-    # is expected to write it that way); the parser just extracts the
-    # raw text. The escaped form would be `a]]]]><![CDATA[>b` from the
-    # model side, but the parser does not perform the inverse — we
-    # just verify it doesn't crash and returns the raw bytes.
     args = tcs[0]["function"]["arguments"]
-    assert "a]]>b" in args
+    assert json.loads(args)["x"] == "a]]>b"

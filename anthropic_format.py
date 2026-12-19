@@ -14,7 +14,7 @@ from tool_dsml import (
     format_tool_calls_for_prompt,
     build_dsml_tool_prompt,
 )
-from tool_sieve import StreamSieve
+from tool_sieve import StreamSieve, has_declared_tools
 
 # ---- Pydantic models for Anthropic request ----
 
@@ -74,7 +74,7 @@ def _extract_text_from_blocks(content: Any) -> str:
         if isinstance(block, dict):
             t = block.get("type", "")
             if t == "text":
-                texts.append(block.get("text", ""))
+                texts.append(block.get("text") or "")
             elif t == "tool_result":
                 tc = block.get("content", "")
                 texts.append(tc if isinstance(tc, str) else _extract_text_from_blocks(tc))
@@ -83,7 +83,7 @@ def _extract_text_from_blocks(content: Any) -> str:
                 texts.append(block.text or "")
             elif block.type == "tool_result":
                 texts.append(block.content if isinstance(block.content, str) else _extract_text_from_blocks(block.content))
-    return "".join(texts)
+    return "\n".join(texts)
 
 
 def _tool_use_blocks_to_dsml(content: Any) -> str:
@@ -167,7 +167,7 @@ def build_anthropic_prompt(
                             elif isinstance(tc, list):
                                 text_parts.append(f"{prefix} {_extract_text_from_blocks(tc)}")
                         elif bt == "text":
-                            text_parts.append(block.get("text", ""))
+                            text_parts.append(block.get("text") or "")
                     elif isinstance(block, ContentBlock):
                         if block.type == "tool_result":
                             tc = block.content
@@ -179,7 +179,8 @@ def build_anthropic_prompt(
                         elif block.type == "text":
                             text_parts.append(block.text or "")
                 if text_parts:
-                    parts.append(f"User: {''.join(text_parts)}")
+                    joined = "\n".join(text_parts)
+                    parts.append(f"User: {joined}")
             else:
                 parts.append(f"User: {content}")
         elif role == "assistant":
@@ -332,8 +333,9 @@ def stream_response(
         in_thinking = True
 
     parse_fn = lambda text: parse_dsml_tool_calls(text, tool_names)
-    sieve = StreamSieve(parse_fn=parse_fn)
+    sieve = StreamSieve(parse_fn=parse_fn, detect_tools=has_declared_tools(tool_names))
     full_buf = ""
+    emitted_text = False
 
     for token in token_stream:
         if isinstance(token, dict):
@@ -354,6 +356,7 @@ def stream_response(
 
         # Normal text token — feed to sieve
         full_buf += token
+        pending_calls = []
         for evt in sieve.feed(token):
             if evt.type == "text" and evt.data:
                 if in_thinking:
@@ -361,13 +364,16 @@ def stream_response(
                 if not in_text:
                     yield from _open_text()
                 yield _block_delta(idx, "text_delta", text=evt.data)
+                emitted_text = True
             elif evt.type == "tool_calls":
-                yield from _close()
-                yield from _emit_tool_use_blocks(evt.data, idx)
-                idx += len(evt.data)
-                yield _message_delta("tool_use")
-                yield _message_stop()
-                return
+                pending_calls.extend(evt.data)
+        if pending_calls:
+            yield from _close()
+            yield from _emit_tool_use_blocks(pending_calls, idx)
+            idx += len(pending_calls)
+            yield _message_delta("tool_use")
+            yield _message_stop()
+            return
 
     # Flush sieve
     for evt in sieve.flush():
@@ -377,6 +383,7 @@ def stream_response(
             if not in_text:
                 yield from _open_text()
             yield _block_delta(idx, "text_delta", text=evt.data)
+            emitted_text = True
         elif evt.type == "tool_calls":
             yield from _close()
             yield from _emit_tool_use_blocks(evt.data, idx)
@@ -384,8 +391,10 @@ def stream_response(
             yield _message_stop()
             return
 
-    # Fallback: full-buf parse
-    if full_buf:
+    # Fallback: only reparse when nothing visible was already streamed.
+    # Re-running DSML over full_buf after prose was emitted can duplicate
+    # tool_use blocks or rewrite text the client already received.
+    if full_buf and not emitted_text:
         tc_result, _ = parse_dsml_tool_calls(full_buf, tool_names)
         if tc_result:
             yield from _close()

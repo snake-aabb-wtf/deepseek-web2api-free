@@ -1,5 +1,6 @@
 """Responses HTTP adapter. Runtime ownership is injected by the application."""
 from contextlib import aclosing
+import asyncio
 import json
 import time
 
@@ -116,6 +117,7 @@ def create_responses_router(*, store, acquire, authenticate, scope, controls, mo
                 request_log.begin(_rl_ctx)
                 request_log.set_account(getattr(acquired.acct, "email", ""), getattr(acquired.acct, "id", ""))
                 wire, calls = ResponseStream(req, response_id, model(), prompt, created), []
+                finished = False
                 try:
                     for frame in wire.start(): yield frame
                     with phase(trace.observe, 'generation'):
@@ -135,13 +137,22 @@ def create_responses_router(*, store, acquire, authenticate, scope, controls, mo
                     response = wire.response()
                     save(response)
                     record((time.monotonic() - started) * 1000, True)
+                    finished = True
                     trace.finish('completed')
                     yield wire.emit('response.completed', response=response)
+                except asyncio.CancelledError:
+                    if not finished:
+                        request_log.finish(cancelled=True)
+                        finished = True
+                    raise
                 except Exception as error:
                     record((time.monotonic() - started) * 1000, False)
+                    finished = True
                     trace.finish('failed', classify_error(error).code)
                     yield wire.fail(public_error(error))
                 finally:
+                    if not finished:
+                        request_log.finish(cancelled=True)
                     acquired.release()
                     trace.finish('cancelled')
             return AccountStreamingResponse(acquired, events(), media_type='text/event-stream',
