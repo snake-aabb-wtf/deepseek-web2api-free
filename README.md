@@ -1,6 +1,6 @@
 # DeepSeek Chat API Proxy
 
-**v4.3.0** 新增上下文压缩、请求列表、API Key 加密复制和上游会话自动清理，并修复启动配置与多项稳定性问题。[发布与升级说明](docs/release-notes/v4.3.0.md)
+**v4.3.1** 修复思考模式空正文，以及账号池忙碌立即失败、首次错误无法自动恢复的问题。[发布与升级说明](docs/release-notes/v4.3.1.md)
 
 > 将 DeepSeek Chat (chat.deepseek.com) 的私有 API 转换为 OpenAI / Anthropic 兼容格式。
 
