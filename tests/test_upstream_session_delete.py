@@ -39,7 +39,7 @@ def isolated_runtime(tmp_path, monkeypatch):
 
 
 def _quiet_pool(monkeypatch):
-    monkeypatch.setattr(server.pool, "release", lambda acct: None)
+    monkeypatch.setattr(server.pool, "release", lambda acct, lease=None: None)
     monkeypatch.setattr(server._UPSTREAM_LIMITER, "release", lambda: None)
 
 
@@ -330,6 +330,7 @@ def test_stateless_request_deletes_after_the_upstream_call(monkeypatch):
     payload = server._handle_nonstream("chatcmpl-test", "User: hi")
     assert payload["choices"][0]["message"]["content"] == "hello from upstream"
     assert recording.events[:2] == [("create", "s1"), ("chat", "s1")]
+    assert server.wait_upstream_session_cleanup()
     assert recording.deleted == [["s1"]]
     assert recording.events[-1] == ("delete", ["s1"])
 
@@ -340,6 +341,7 @@ def test_delete_failure_does_not_change_the_response(monkeypatch):
     _bind(monkeypatch, recording)
     payload = server._handle_nonstream("chatcmpl-test", "User: hi")
     assert payload["choices"][0]["message"]["content"] == "hello from upstream"
+    assert server.wait_upstream_session_cleanup()
     assert "cleanup failed" not in json.dumps(payload)
 
 
@@ -349,6 +351,7 @@ def test_switch_off_skips_delete_and_forgets_the_throwaway(monkeypatch):
     _bind(monkeypatch, recording)
     REGISTRY.record("account-a", "pre")
     server._handle_nonstream("chatcmpl-test", "User: hi")
+    assert server.wait_upstream_session_cleanup()
     assert recording.deleted == []
     assert recording.forgotten == [["s1"]]
     assert REGISTRY.owner("s1") is None
@@ -371,6 +374,7 @@ def test_cached_multi_turn_keeps_the_live_session_and_deletes_retries(monkeypatc
     recording.extra_on_chat = 1
     recording.replace_on_chat = True
     server._handle_nonstream("chatcmpl-3", "User: retry", cache_key="conv")
+    assert server.wait_upstream_session_cleanup()
     assert recording.deleted == [["s1"]]
     assert cache.get("conv").chat_session_id == "s2"
 
@@ -381,6 +385,7 @@ def test_discarded_retry_is_deleted_while_the_cached_session_stays(monkeypatch):
     recording.extra_on_chat = 1
     _bind(monkeypatch, recording, cache)
     server._handle_nonstream("chatcmpl-1", "User: hi", cache_key="conv")
+    assert server.wait_upstream_session_cleanup()
     assert recording.deleted == [["s2"]]
     assert cache.get("conv").chat_session_id == "s1"
 
@@ -398,7 +403,9 @@ def test_invalidated_cache_deletes_once_at_release(monkeypatch):
     with pytest.raises(HTTPException) as caught:
         server._handle_nonstream("chatcmpl-1", "User: hi", cache_key="conv")
     assert caught.value.status_code == 429
+    assert caught.value.headers["Retry-After"]
     assert cache.get("conv") is None
+    assert server.wait_upstream_session_cleanup()
     assert recording.deleted == [["s1"]]
 
 
@@ -413,6 +420,7 @@ def test_stream_deletes_after_the_client_receives_done(monkeypatch):
                 recording.events.append(("client-got-done",))
 
     asyncio.run(consume())
+    assert server.wait_upstream_session_cleanup()
     kinds = [event[0] for event in recording.events]
     assert kinds.index("client-got-done") < kinds.index("delete")
     assert recording.deleted == [["s1"]]
@@ -430,10 +438,12 @@ def test_stream_disconnect_deletes_a_stateless_session_and_keeps_a_cached_one(mo
         await asyncio.wait_for(iterator.aclose(), timeout=5)
 
     asyncio.run(disconnect(None))
+    assert server.wait_upstream_session_cleanup()
     assert recording.deleted == [["s1"]]
 
     recording.deleted.clear()
     asyncio.run(disconnect("conv"))
+    assert server.wait_upstream_session_cleanup()
     assert recording.deleted == []
     assert cache.get("conv").chat_session_id == "s2"
 
@@ -521,3 +531,44 @@ def test_health_check_deletes_only_its_probe(monkeypatch, tmp_path):
     assert pool.check_health(account) is True
     assert deleted == [("forget", ["probe-1"])]
     assert REGISTRY.owner("probe-1") is None
+
+
+def test_session_delete_overflow_does_not_decrement_pending(monkeypatch):
+    ran = []
+    monkeypatch.setattr(
+        server, "_delete_upstream_sessions_now", lambda *a, **k: ran.append(True)
+    )
+    with server._SESSION_DELETE_LOCK:
+        previous = server._SESSION_DELETE_PENDING
+        server._SESSION_DELETE_PENDING = server._SESSION_DELETE_MAX_PENDING
+    try:
+        server._schedule_upstream_session_cleanup(object(), object(), ["sess-overflow"])
+        assert ran == [True]
+        with server._SESSION_DELETE_LOCK:
+            assert server._SESSION_DELETE_PENDING == server._SESSION_DELETE_MAX_PENDING
+    finally:
+        with server._SESSION_DELETE_LOCK:
+            server._SESSION_DELETE_PENDING = previous
+
+
+def test_session_delete_submit_failure_decrements_once(monkeypatch):
+    ran = []
+    monkeypatch.setattr(
+        server, "_delete_upstream_sessions_now", lambda *a, **k: ran.append(True)
+    )
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("submit failed")
+
+    monkeypatch.setattr(server._SESSION_DELETE_EXECUTOR, "submit", boom)
+    with server._SESSION_DELETE_LOCK:
+        previous = server._SESSION_DELETE_PENDING
+        server._SESSION_DELETE_PENDING = 1
+    try:
+        server._schedule_upstream_session_cleanup(object(), object(), ["sess-submit"])
+        assert ran == [True]
+        with server._SESSION_DELETE_LOCK:
+            assert server._SESSION_DELETE_PENDING == 1
+    finally:
+        with server._SESSION_DELETE_LOCK:
+            server._SESSION_DELETE_PENDING = previous

@@ -902,6 +902,8 @@ Client API keys are managed in WebUI > Settings, and only hashes are stored in S
 | `AUTO_DELETE_UPSTREAM_SESSIONS` | on (unset) | delete upstream chats this proxy created, after the request ends. The WebUI switch writes `data/runtime_settings.json` and then overrides this variable |
 | `SESSION_CACHE_MAX` | `10000` | maximum chat completions/Anthropic session-cache entries |
 | `DEEPSEEK_MAX_CONCURRENCY` | `2` | upstream request concurrency limit shared across accounts |
+| `ACCOUNT_ACQUIRE_WAIT_SECONDS` | `30` | seconds to wait for a busy account before 503; empty or all-error pools fail immediately |
+| `ACCOUNT_RECOVERY_DELAY_SECONDS` | `0.5` | delay before the background health probe after an account enters error |
 | `DEEPSEEK_RATE_LIMIT_RETRY_DELAYS` | `5,15` | comma-separated backoff delays in seconds after upstream rate limiting |
 
 Responses TTL, record count, byte and history-depth limits are configured separately; see [Responses state settings](docs/responses-api_en.md).

@@ -235,6 +235,17 @@ class SessionCache:
             log.debug("session_cache_swept", extra={"evicted": len(expired)})
             self._emit_removed(expired)
 
+    def contains_session(self, session_id: str) -> bool:
+        """True when a live cache entry still points at this upstream session."""
+        if not session_id:
+            return False
+        now = time.time()
+        with self._lock:
+            for expires_at, sess in self._data.values():
+                if expires_at > now and getattr(sess, "chat_session_id", None) == session_id:
+                    return True
+        return False
+
     def stats(self) -> dict:
         with self._lock:
             return {

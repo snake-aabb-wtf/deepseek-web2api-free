@@ -57,6 +57,83 @@ def _is_real_stream_chunk(token) -> bool:
         return bool(token.get("content"))
     return False
 
+
+_FRAGMENT_SWITCH_OPS = {"", "SET", "APPEND"}
+
+
+def _active_fragment(fragments):
+    """Return the last dict fragment; the active one is always last."""
+    if not isinstance(fragments, list):
+        return None
+    return next((item for item in reversed(fragments) if isinstance(item, dict)), None)
+
+
+class _FragmentTracker:
+    """Shared THINK/RESPONSE fragment state for stream and non-stream parsers.
+
+    Upstream may switch fragments with ``o`` absent, ``SET``, or ``APPEND``.
+    Non-text fragments (SEARCH/TIP/REQUEST/...) are ignored so their seed and
+    later ``-1/content`` appends never leak into content or thinking.
+    Repeated snapshots of the same fragment id emit only the unseen suffix.
+    """
+
+    def __init__(self):
+        self.frag_type = None  # None | 'thinking' | 'content' | 'ignore'
+        self.fragment_id = None
+        self._emitted: dict = {}
+
+    def apply_fragments(self, fragments):
+        frag = _active_fragment(fragments)
+        if frag is None:
+            return None
+        kind = str(frag.get("type") or "")
+        raw_id = frag.get("id")
+        self.fragment_id = raw_id if isinstance(raw_id, (int, str)) else None
+        if kind == "THINK":
+            self.frag_type = "thinking"
+        elif kind == "RESPONSE":
+            self.frag_type = "content"
+        else:
+            self.frag_type = "ignore"
+            return None
+        seed = frag.get("content", "")
+        if not isinstance(seed, str) or not seed:
+            return None
+        text = self._unseen_suffix(seed)
+        if not text:
+            return None
+        return self.frag_type, text
+
+    def append_text(self, text):
+        if not isinstance(text, str) or not text:
+            return None
+        if self.frag_type == "ignore":
+            return None
+        channel = "thinking" if self.frag_type == "thinking" else "content"
+        self._remember(text)
+        return channel, text
+
+    def _unseen_suffix(self, snapshot: str) -> str:
+        fid = self.fragment_id
+        if fid is None:
+            self._remember(snapshot)
+            return snapshot
+        already = self._emitted.get(fid, "")
+        if snapshot.startswith(already):
+            suffix = snapshot[len(already):]
+            self._emitted[fid] = snapshot
+            return suffix
+        if already.startswith(snapshot) or already.endswith(snapshot):
+            return ""
+        self._emitted[fid] = already + snapshot
+        return snapshot
+
+    def _remember(self, text: str) -> None:
+        fid = self.fragment_id
+        if fid is None or not text:
+            return
+        self._emitted[fid] = self._emitted.get(fid, "") + text
+
 BASE_URL = "https://chat.deepseek.com"
 IMPERSONATE = os.environ.get("DEEPSEEK_IMPERSONATE", "chrome131")
 try:
@@ -913,62 +990,42 @@ class DeepSeekAdapter:
         # Collect all content from both normal mode and expert fragment mode
         content_parts = []
         thinking_parts = []
-        frag_type = None  # None, 'thinking', 'content'
+        fragments = _FragmentTracker()
+
+        def _collect(piece):
+            if not piece:
+                return
+            channel, text = piece
+            (thinking_parts if channel == "thinking" else content_parts).append(text)
 
         for event_type, data in events:
             if not isinstance(data, dict):
                 continue
             p = data.get("p", "")
-            o = data.get("o", "")
+            o = data.get("o") or ""
             v = data.get("v", "")
 
             # Expert mode: initial response with fragments
             if isinstance(v, dict) and 'response' in v:
                 resp_data = v['response']
-                fragments = resp_data.get('fragments', [])
-                if fragments:
-                    ft = fragments[0].get('type', '')
-                    frag_type = 'thinking' if ft == 'THINK' else 'content'
-                    fc = fragments[0].get('content', '')
-                    if isinstance(fc, str) and fc:
-                        (thinking_parts if frag_type == 'thinking' else content_parts).append(fc)
+                initial = resp_data.get('fragments', [])
+                if initial:
+                    _collect(fragments.apply_fragments(initial))
                 continue
 
             # Expert mode: fragment content append
             if p == "response/fragments/-1/content" and o == "APPEND":
-                if isinstance(v, str) and v:
-                    if frag_type == 'thinking':
-                        thinking_parts.append(v)
-                    else:
-                        content_parts.append(v)
+                _collect(fragments.append_text(v))
                 continue
             if p == "response/fragments/-1/content" and not o:
                 # Frag content without o (happens after fragment switch)
-                if isinstance(v, str) and v:
-                    if frag_type == 'thinking':
-                        thinking_parts.append(v)
-                    else:
-                        content_parts.append(v)
+                _collect(fragments.append_text(v))
                 continue
 
-            # Expert mode: fragment switch
-            if p == "response/fragments" and o == "APPEND":
+            # Expert mode: fragment switch (plain SET, explicit SET, or APPEND)
+            if p == "response/fragments" and o in _FRAGMENT_SWITCH_OPS:
                 if isinstance(v, list) and v:
-                    frag = v[0]
-                    new_type = frag.get('type', '')
-                    if new_type == 'RESPONSE':
-                        frag_type = 'content'
-                    elif new_type == 'THINK':
-                        frag_type = 'thinking'
-                    # A short answer can arrive entirely inside the APPEND that
-                    # introduces the RESPONSE fragment (observed for
-                    # "1+1=? 只回答数字" with thinking on: the frame carries
-                    # content="2" and there is no follow-up content token).
-                    # Without this the non-stream path returned an empty answer.
-                    seed = frag.get('content', '')
-                    if isinstance(seed, str) and seed:
-                        (thinking_parts if frag_type == 'thinking'
-                         else content_parts).append(seed)
+                    _collect(fragments.apply_fragments(v))
                 continue
 
             # Normal mode
@@ -979,12 +1036,7 @@ class DeepSeekAdapter:
 
             # Plain token event — belongs to current fragment or normal mode
             if "v" in data and "p" not in data and "o" not in data:
-                token = data["v"]
-                if isinstance(token, str) and token:
-                    if frag_type == 'thinking':
-                        thinking_parts.append(token)
-                    else:
-                        content_parts.append(token)
+                _collect(fragments.append_text(data["v"]))
                 continue
 
         content = "".join(content_parts)
@@ -1125,7 +1177,7 @@ class DeepSeekAdapter:
                     body_text = ""
                 raise WAFChallengeError(kind, resp.status_code, body_text)
             resp.raise_for_status()
-            frag_type = None  # None, 'thinking', 'content'
+            fragments = _FragmentTracker()
             current_event = ""  # tracks the most recent `event:` SSE field
 
             for line in resp.iter_lines():
@@ -1168,7 +1220,7 @@ class DeepSeekAdapter:
                     continue
 
                 p = data.get("p", "")
-                o = data.get("o", "")
+                o = data.get("o") or ""
                 v = data.get("v", "")
 
                 # Account-level mute enforcement arrives as a plain JSON
@@ -1222,18 +1274,17 @@ class DeepSeekAdapter:
                 # Initial response with fragments (expert mode)
                 if isinstance(v, dict) and 'response' in v:
                     resp_data = v['response']
-                    fragments = resp_data.get('fragments', [])
-                    if fragments:
-                        ft = fragments[0].get('type', '')
-                        frag_type = 'thinking' if ft == 'THINK' else 'content'
-                        fc = fragments[0].get('content', '')
-                        if isinstance(fc, str) and fc:
-                            if frag_type == 'thinking':
-                                yield {"__type": "thinking", "content": fc}
+                    initial = resp_data.get('fragments', [])
+                    if initial:
+                        piece = fragments.apply_fragments(initial)
+                        if piece:
+                            channel, text = piece
+                            if channel == "thinking":
+                                yield {"__type": "thinking", "content": text}
                             else:
-                                yield fc
+                                yield text
                     else:
-                        frag_type = 'content'
+                        fragments.frag_type = 'content'
                         content = resp_data.get('content', '')
                         if isinstance(content, str) and content:
                             yield content
@@ -1241,38 +1292,37 @@ class DeepSeekAdapter:
 
                 # Fragment content append (expert mode)
                 if p == "response/fragments/-1/content" and o == "APPEND":
-                    if isinstance(v, str) and v:
-                        if frag_type == 'thinking':
-                            yield {"__type": "thinking", "content": v}
+                    piece = fragments.append_text(v)
+                    if piece:
+                        channel, text = piece
+                        if channel == "thinking":
+                            yield {"__type": "thinking", "content": text}
                         else:
-                            yield v
+                            yield text
                     continue
 
                 # Fragment content without o (after fragment switch in batched responses)
                 if p == "response/fragments/-1/content" and not o:
-                    if isinstance(v, str) and v:
-                        if frag_type == 'thinking':
-                            yield {"__type": "thinking", "content": v}
+                    piece = fragments.append_text(v)
+                    if piece:
+                        channel, text = piece
+                        if channel == "thinking":
+                            yield {"__type": "thinking", "content": text}
                         else:
-                            yield v
+                            yield text
                     continue
 
-                # Fragment switch (expert mode)
-                if p == "response/fragments" and o == "APPEND":
+                # Fragment switch (expert mode): plain SET, explicit SET, or APPEND.
+                # The active fragment is the last dict in the list.
+                if p == "response/fragments" and o in _FRAGMENT_SWITCH_OPS:
                     if isinstance(v, list) and v:
-                        new_type = v[0].get('type', '')
-                        if new_type == 'RESPONSE':
-                            frag_type = 'content'
-                        elif new_type == 'THINK':
-                            frag_type = 'thinking'
-                        # Short answers may be entirely in the new fragment,
-                        # with no subsequent content token (same as non-stream).
-                        seed = v[0].get('content', '')
-                        if isinstance(seed, str) and seed:
-                            if frag_type == 'thinking':
-                                yield {"__type": "thinking", "content": seed}
+                        piece = fragments.apply_fragments(v)
+                        if piece:
+                            channel, text = piece
+                            if channel == "thinking":
+                                yield {"__type": "thinking", "content": text}
                             else:
-                                yield seed
+                                yield text
                     continue
 
                 # Normal mode content
@@ -1283,12 +1333,13 @@ class DeepSeekAdapter:
 
                 # Plain token event
                 if "v" in data and "p" not in data and "o" not in data:
-                    token = data["v"]
-                    if isinstance(token, str) and token:
-                        if frag_type == 'thinking':
-                            yield {"__type": "thinking", "content": token}
+                    piece = fragments.append_text(data["v"])
+                    if piece:
+                        channel, text = piece
+                        if channel == "thinking":
+                            yield {"__type": "thinking", "content": text}
                         else:
-                            yield token
+                            yield text
                     continue
 
                 # Status

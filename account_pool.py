@@ -7,6 +7,7 @@ panel-managed accounts.
 """
 import hashlib
 import json
+import math
 import os
 import secrets
 import tempfile
@@ -39,14 +40,33 @@ log = get_logger("account_pool")
 STORE_VERSION = 1
 DEFAULT_STORE_PATH = Path(__file__).resolve().parent / "data" / "accounts.json"
 
-# Auto-recovery: when an account has accumulated this many errors,
-# schedule a background health check to clear the error state if the
-# upstream is reachable again. Set to 0 to disable (every error is
-# permanent until manual relogin).
-_RECOVER_ERROR_THRESHOLD = 3
+# Auto-recovery: entering `error` (including the first failure) schedules a
+# delayed background health check. DISABLE_AUTO_RECOVER turns this off so
+# every error stays until a manual relogin.
 _RECOVER_FLAG_DISABLED = os.environ.get("DISABLE_AUTO_RECOVER", "").lower() in {
     "1", "true", "yes", "on",
 }
+
+
+def _finite_env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, str(default))
+    try:
+        value = float(raw if raw not in (None, "") else default)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(value):
+        return default
+    return value
+
+
+def _recovery_delay_seconds() -> float:
+    return max(0.0, _finite_env_float("ACCOUNT_RECOVERY_DELAY_SECONDS", 0.5))
+
+
+def _recovery_retry_delay_seconds(error_count: int) -> float:
+    base = _recovery_delay_seconds()
+    exponent = max(0, min(int(error_count or 1) - 1, 4))
+    return min(30.0, max(base, 1.0) * (2 ** exponent))
 
 
 def _now() -> int:
@@ -97,6 +117,7 @@ class Account:
     error_count: int = 0
     last_error: str = ""
     last_used: float = 0.0
+    lease_id: int = 0
     _adapter: Optional[DeepSeekAdapter] = field(default=None, repr=False)
 
     @property
@@ -145,6 +166,7 @@ class AccountPool:
 
     def __init__(self):
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
         self._accounts: list[Account] = []
         self._next_idx = 0
         self._recovering: set[str] = set()
@@ -270,6 +292,7 @@ class AccountPool:
             )
             self._accounts.append(acct)
             self._save_persisted_accounts_locked()
+            self._cond.notify_all()
             return acct
 
     def get_by_id(self, account_id: str) -> Optional[Account]:
@@ -302,6 +325,7 @@ class AccountPool:
                 acct.state = "idle"
                 acct.error_count = 0
                 acct.last_error = ""
+                self._cond.notify_all()
             self._save_persisted_accounts_locked()
             return acct
 
@@ -313,7 +337,9 @@ class AccountPool:
                 self._accounts.pop(idx)
                 if self._next_idx >= len(self._accounts):
                     self._next_idx = 0
+                self._recovering.discard(account_id)
                 self._save_persisted_accounts_locked()
+                self._cond.notify_all()
                 return True
             return False
 
@@ -345,24 +371,78 @@ class AccountPool:
 
     # ── Selection ──────────────────────────────────────────────
 
+    def _acquire_locked(self) -> Optional[Account]:
+        if not self._accounts:
+            return None
+        n = len(self._accounts)
+        for _ in range(n):
+            idx = self._next_idx % n
+            self._next_idx += 1
+            acct = self._accounts[idx]
+            if acct.state == "idle":
+                self._begin_lease_locked(acct)
+                return acct
+        return None
+
+    def _acquire_by_id_locked(self, account_id: str) -> Optional[Account]:
+        for acct in self._accounts:
+            if acct.id == account_id and acct.state == "idle":
+                self._begin_lease_locked(acct)
+                return acct
+        return None
+
+    def _begin_lease_locked(self, acct: Account) -> None:
+        acct.state = "busy"
+        acct.lease_id += 1
+        acct.last_used = time.time()
+
+    def _lease_matches_locked(self, acct: Account, lease) -> bool:
+        return lease is None or acct.lease_id == lease
+
+    def _account_in_pool_locked(self, acct: Account) -> bool:
+        return any(item is acct for item in self._accounts)
+
+    def _has_busy_locked(self) -> bool:
+        return any(acct.state == "busy" for acct in self._accounts)
+
+    def _account_busy_locked(self, account_id: str) -> bool:
+        return any(acct.id == account_id and acct.state == "busy" for acct in self._accounts)
+
     def acquire(self) -> Optional[Account]:
         """Get the next idle account (round-robin), or None if all busy.
 
-        Returns None when no configured account is idle.
+        Returns None when no configured account is idle. This call never waits;
+        request paths that can queue should use ``acquire_wait``.
         """
         with self._lock:
-            if not self._accounts:
-                return None
-            n = len(self._accounts)
-            for _ in range(n):
-                idx = self._next_idx % n
-                self._next_idx += 1
-                acct = self._accounts[idx]
-                if acct.state == "idle":
-                    acct.state = "busy"
-                    acct.last_used = time.time()
+            return self._acquire_locked()
+
+    def acquire_wait(self, timeout: float = 0.0, cancel_event=None) -> Optional[Account]:
+        """Wait up to ``timeout`` seconds for a busy account to become idle.
+
+        Returns immediately when the pool is empty or every account is in
+        ``error`` (nothing busy that could free up). ``cancel_event`` lets a
+        disconnected caller abort the wait without leaking a slot.
+        """
+        try:
+            timeout = max(0.0, float(timeout or 0.0))
+        except (TypeError, ValueError):
+            timeout = 0.0
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while True:
+                acct = self._acquire_locked()
+                if acct is not None:
                     return acct
-            return None
+                if timeout <= 0 or not self._has_busy_locked():
+                    return None
+                if cancel_event is not None and cancel_event.is_set():
+                    return None
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                slice_timeout = min(remaining, 0.1) if cancel_event is not None else remaining
+                self._cond.wait(timeout=slice_timeout)
 
     def acquire_by_id(self, account_id: str) -> Optional[Account]:
         """Acquire one specific idle account.
@@ -374,57 +454,102 @@ class AccountPool:
         if not account_id:
             return None
         with self._lock:
-            candidates = self._accounts
-            for acct in candidates:
-                if acct.id == account_id and acct.state == "idle":
-                    acct.state = "busy"
-                    acct.last_used = time.time()
-                    return acct
+            return self._acquire_by_id_locked(account_id)
+
+    def acquire_by_id_wait(self, account_id: str, timeout: float = 0.0,
+                           cancel_event=None) -> Optional[Account]:
+        """Wait for one specific account when it is currently busy."""
+        if not account_id:
             return None
+        try:
+            timeout = max(0.0, float(timeout or 0.0))
+        except (TypeError, ValueError):
+            timeout = 0.0
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while True:
+                acct = self._acquire_by_id_locked(account_id)
+                if acct is not None:
+                    return acct
+                if timeout <= 0 or not self._account_busy_locked(account_id):
+                    return None
+                if cancel_event is not None and cancel_event.is_set():
+                    return None
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                slice_timeout = min(remaining, 0.1) if cancel_event is not None else remaining
+                self._cond.wait(timeout=slice_timeout)
 
-    def release(self, acct: Account):
-        """Mark account back to idle unless it was already marked as error."""
-        with self._lock:
-            if acct.state == "busy":
-                acct.state = "idle"
+    def release(self, acct: Account, lease=None):
+        """Mark account back to idle unless it was already marked as error.
 
-    def mark_error(self, acct: Account, error_msg: str = ""):
-        """Mark an account as `error`. If it has failed too many times, schedule
-        a background health check to see if the credentials have come back
-        (e.g. WAF challenge window expired, IP block lifted). The threshold
-        is intentionally low so that transient blips heal automatically.
+        ``lease`` is the acquisition token from the matching ``acquire()``.
+        A stale release from an earlier holder is ignored so it cannot free
+        an account that a later request already owns. ``lease=None`` keeps
+        the historical direct-call behaviour used by tests and admin helpers.
         """
         with self._lock:
+            if not self._lease_matches_locked(acct, lease):
+                return
+            if acct.state == "busy":
+                acct.state = "idle"
+                self._cond.notify_all()
+
+    def _schedule_recover_locked(self, acct: Account) -> bool:
+        if _RECOVER_FLAG_DISABLED or acct.id in self._recovering:
+            return False
+        self._recovering.add(acct.id)
+        return True
+
+    def _start_recover_thread(self, acct: Account) -> None:
+        thread = threading.Thread(
+            target=self._background_recover,
+            args=(acct,),
+            daemon=True,
+        )
+        try:
+            thread.start()
+        except Exception:
+            with self._lock:
+                self._recovering.discard(acct.id)
+            raise
+
+    def mark_error(self, acct: Account, error_msg: str = "", lease=None):
+        """Mark an account as `error` and schedule a delayed recovery probe.
+
+        A single failure used to leave the account in ``error`` forever:
+        recovery only started at error_count >= 3, but an error account is
+        never acquired again so the counter could not climb. The first error
+        now schedules the same deduplicated background probe.
+
+        When ``lease`` is given, a stale holder cannot mark a later request's
+        acquisition as failed.
+        """
+        with self._lock:
+            if not self._lease_matches_locked(acct, lease):
+                return
             acct.state = "error"
             acct.error_count += 1
             acct.last_error = error_msg
-            should_recover = (
-                not _RECOVER_FLAG_DISABLED
-                and acct.error_count >= _RECOVER_ERROR_THRESHOLD
-                and acct.id not in self._recovering
-            )
-            if should_recover:
-                self._recovering.add(acct.id)
+            should_recover = self._schedule_recover_locked(acct)
+            self._cond.notify_all()
 
         if should_recover:
             # Run the health check on a background thread so the request
             # thread isn't blocked. We don't wait for the result; acquire()
             # will see the new state next time.
-            t = threading.Thread(
-                target=self._background_recover,
-                args=(acct,),
-                daemon=True,
-            )
-            try:
-                t.start()
-            except Exception:
-                with self._lock:
-                    self._recovering.discard(acct.id)
-                raise
+            self._start_recover_thread(acct)
 
     def _background_recover(self, acct: Account) -> None:
+        retry = False
         try:
+            delay = _recovery_delay_seconds()
+            if delay:
+                time.sleep(delay)
             with self._lock:
+                if not self._account_in_pool_locked(acct) or acct.state != "error":
+                    return
                 fingerprint = acct.fingerprint
             ok = self.check_health(acct)
             if ok:
@@ -433,8 +558,18 @@ class AccountPool:
                     # account to idle; a concurrent acquire may also have
                     # marked it busy. Reset only while this probe still owns
                     # the error state, and do it under the same lock hold.
-                    if acct.fingerprint == fingerprint and acct.state == "error":
+                    if (self._account_in_pool_locked(acct)
+                            and acct.fingerprint == fingerprint
+                            and acct.state == "error"):
                         self._mark_recovered_locked(acct)
+            else:
+                with self._lock:
+                    retry = (
+                        self._account_in_pool_locked(acct)
+                        and not _RECOVER_FLAG_DISABLED
+                        and acct.state == "error"
+                        and acct.fingerprint == fingerprint
+                    )
             log.info(
                 "background_recover_finished",
                 extra={"id": acct.id, "ok": ok, "error": acct.last_error},
@@ -445,14 +580,41 @@ class AccountPool:
                 extra={"id": acct.id, "error": str(e)},
             )
         finally:
+            should_retry = False
+            retry_delay = 0.0
             with self._lock:
-                self._recovering.discard(acct.id)
+                if (retry and self._account_in_pool_locked(acct)
+                        and acct.state == "error"):
+                    # Keep the id in `_recovering` across the backoff sleep so
+                    # a concurrent mark_error() cannot start a second probe.
+                    should_retry = True
+                    retry_delay = _recovery_retry_delay_seconds(acct.error_count)
+                else:
+                    self._recovering.discard(acct.id)
+            if should_retry:
+                if retry_delay:
+                    time.sleep(retry_delay)
+                start = False
+                with self._lock:
+                    if (self._account_in_pool_locked(acct)
+                            and acct.state == "error"
+                            and not _RECOVER_FLAG_DISABLED):
+                        start = True
+                    else:
+                        self._recovering.discard(acct.id)
+                if start:
+                    try:
+                        self._start_recover_thread(acct)
+                    except Exception:
+                        with self._lock:
+                            self._recovering.discard(acct.id)
 
     def _mark_recovered_locked(self, acct: Account) -> None:
         acct.state = "idle"
         acct.error_count = 0
         acct.last_error = ""
         acct._adapter = None
+        self._cond.notify_all()
 
     def mark_recovered(self, acct: Account) -> None:
         """Public hook: reset error counters and return to idle."""

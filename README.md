@@ -902,6 +902,8 @@ DeepSeek 的 Token 有效期不明确。认证失败可能是 HTTP 401/403，也
 | `AUTO_DELETE_UPSTREAM_SESSIONS` | 开启（未设置） | 请求结束后删除本代理创建的上游会话。WebUI 开关写入 `data/runtime_settings.json` 后覆盖此变量 |
 | `SESSION_CACHE_MAX` | `10000` | 聊天补全/Anthropic 会话缓存的最大条目数 |
 | `DEEPSEEK_MAX_CONCURRENCY` | `2` | 所有账号共享的上游请求并发上限 |
+| `ACCOUNT_ACQUIRE_WAIT_SECONDS` | `30` | 账号忙碌时的最长等待秒数；池空或全部 error 时立即 503 |
+| `ACCOUNT_RECOVERY_DELAY_SECONDS` | `0.5` | 账号进入 error 后后台健康检查的延迟秒数 |
 | `DEEPSEEK_RATE_LIMIT_RETRY_DELAYS` | `5,15` | 上游限流后的重试等待秒数，逗号分隔 |
 
 Responses 的 TTL、记录数量、字节和历史深度限制独立配置，见 [Responses 状态配置](docs/responses-api.md#状态隔离与限制)。
