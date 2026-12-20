@@ -1,6 +1,6 @@
 # AGENTS.md — DeepSeek Chat API Proxy (Preview)
 
-当前发布版本为 **v4.3.0**。FastAPI、管理接口及 WebUI 包使用同一版本号。[中文发布与升级说明](docs/release-notes/v4.3.0.md)
+当前发布版本为 **v4.3.1**。FastAPI、管理接口及 WebUI 包使用同一版本号。[中文发布与升级说明](docs/release-notes/v4.3.1.md)
 
 ## Responses API（2026-10-27）
 
@@ -225,7 +225,8 @@
 
 ### 1.3 项目版本
 
-- 当前主线 `v4.3.0`（2026-12-19）新增上下文压缩、请求列表、API Key 加密复制与上游会话自动清理，并修复启动配置和多项稳定性问题。[发布说明](docs/release-notes/v4.3.0.md)
+- 当前主线 `v4.3.1`（2026-12-21）修复思考模式空正文，以及账号池忙碌等待、错误恢复、租约与会话删除队列问题。[发布说明](docs/release-notes/v4.3.1.md)
+- `v4.3.0`（2026-12-19）新增上下文压缩、请求列表、API Key 加密复制与上游会话自动清理，并修复启动配置和多项稳定性问题。[发布说明](docs/release-notes/v4.3.0.md)
 - `v4.2.0`（2026-11-23）新增中英文管理界面，切换语言时保留当前页面状态。[发布说明](docs/release-notes/v4.2.0.md)
 - `v4.1.5`（2026-10-28）修复重复 DSML 分隔符的流式识别与扫描性能。[发布说明](docs/release-notes/v4.1.5.md)
 - `v4.1.0`（2026-10-27）— 新增 Responses API、图片续聊、多函数调用和标准 SDK 兼容验收；完整变更见 [docs/release-notes/v4.1.0.md](docs/release-notes/v4.1.0.md)。

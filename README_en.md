@@ -2,7 +2,7 @@
 
 Responses API: verified with Python sync/async and JavaScript SDKs for text/images, typed SSE, multiple function calls and immutable `previous_response_id` state. See the [supported subset and examples](docs/responses-api_en.md).
 
-**v4.3.0** adds prompt compression, a request list, recoverable encrypted API keys, and auto-delete of upstream chats, plus startup and stability fixes. [Release and upgrade notes (Chinese)](docs/release-notes/v4.3.0.md)
+**v4.3.1** fixes empty thinking-mode answers and account-pool busy/error lockout. [Release and upgrade notes (Chinese)](docs/release-notes/v4.3.1.md)
 
 > Convert DeepSeek Chat's (chat.deepseek.com) private API into an **OpenAI / Anthropic compatible** format.
 
