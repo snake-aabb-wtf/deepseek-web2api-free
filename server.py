@@ -6,6 +6,7 @@ so ``thinking_enabled`` is the only model-behaviour switch left).
 """
 import atexit
 import json
+import math
 import os
 import sys
 import threading
@@ -518,6 +519,7 @@ class AcquiredAccount:
         self._cache_key = cache_key
         self._cached_session: ChatSession | None = None
         self._released = False
+        self._lease_id = getattr(acct, "lease_id", None)
         self._pending_image_files: dict[str, str] | None = None
         self._seed_image_files: dict[str, str] = {}
         self._created_session_ids: list[str] = []
@@ -764,17 +766,21 @@ class AcquiredAccount:
         for session_id in list(self._in_use_ids):
             REGISTRY.unmark_in_use(session_id)
         self._in_use_ids.clear()
-        pool.release(self.acct)
+        pool.release(self.acct, lease=self._lease_id)
         _UPSTREAM_LIMITER.release()
         if pending:
             _schedule_upstream_session_cleanup(self.adapter, self.acct, pending)
 
 
 def _account_acquire_wait_seconds() -> float:
+    raw = os.environ.get("ACCOUNT_ACQUIRE_WAIT_SECONDS", "30")
     try:
-        return max(0.0, float(os.environ.get("ACCOUNT_ACQUIRE_WAIT_SECONDS", "30") or 30))
-    except ValueError:
+        value = float(raw if raw not in (None, "") else 30)
+    except (TypeError, ValueError):
         return 30.0
+    if not math.isfinite(value):
+        return 30.0
+    return max(0.0, value)
 
 
 def _retry_after_seconds(kind: str = "busy") -> str:
@@ -922,7 +928,7 @@ def _schedule_upstream_session_cleanup(adapter, acct, session_ids: list[str]) ->
     if not snapshot:
         return
 
-    def _run():
+    def _run(counted: bool):
         global _SESSION_DELETE_PENDING
         try:
             _delete_upstream_sessions_now(adapter, acct, snapshot)
@@ -932,8 +938,9 @@ def _schedule_upstream_session_cleanup(adapter, acct, session_ids: list[str]) ->
                 extra={"error": "release", "count": len(snapshot)},
             )
         finally:
-            with _SESSION_DELETE_LOCK:
-                _SESSION_DELETE_PENDING = max(0, _SESSION_DELETE_PENDING - 1)
+            if counted:
+                with _SESSION_DELETE_LOCK:
+                    _SESSION_DELETE_PENDING = max(0, _SESSION_DELETE_PENDING - 1)
 
     with _SESSION_DELETE_LOCK:
         if _SESSION_DELETE_PENDING >= _SESSION_DELETE_MAX_PENDING:
@@ -944,14 +951,14 @@ def _schedule_upstream_session_cleanup(adapter, acct, session_ids: list[str]) ->
             _SESSION_DELETE_PENDING += 1
             overflow = False
     if overflow:
-        _run()
+        _run(counted=False)
         return
     try:
-        _SESSION_DELETE_EXECUTOR.submit(_run)
+        _SESSION_DELETE_EXECUTOR.submit(_run, True)
     except Exception:
         with _SESSION_DELETE_LOCK:
             _SESSION_DELETE_PENDING = max(0, _SESSION_DELETE_PENDING - 1)
-        _run()
+        _run(counted=False)
 
 
 def wait_upstream_session_cleanup(timeout: float = 5.0) -> bool:
@@ -1234,7 +1241,9 @@ async def _prepare_stream_account(prompt, attachments, cache_key, thinking, mode
     return await prepare_account(acquire_for_stream,
         lambda acquired: prepare_turn(acquired, prompt, attachments, thinking=thinking,
                                       model_type=model_type or DEFAULT_MODEL_TYPE),
-        lambda acquired, error: pool.mark_error(acquired.acct, str(error)), runner=run_in_threadpool)
+        lambda acquired, error: pool.mark_error(
+            acquired.acct, str(error), lease=getattr(acquired, "_lease_id", None)
+        ), runner=run_in_threadpool)
 
 
 def _anthropic_nonstream(msg_id: str, prompt: str, tool_names: list[str],
@@ -1274,7 +1283,7 @@ def _anthropic_nonstream(msg_id: str, prompt: str, tool_names: list[str],
         )
     except UpstreamHintError as e:
         _record(0, success=False)
-        pool.mark_error(acq.acct, str(e))
+        pool.mark_error(acq.acct, str(e), lease=getattr(acq, "_lease_id", None))
         raise HTTPException(status_code=502, detail=str(e))
     except UpstreamEmptyError:
         # Empty upstream bodies are transient and should not poison the
@@ -1285,7 +1294,7 @@ def _anthropic_nonstream(msg_id: str, prompt: str, tool_names: list[str],
         raise HTTPException(status_code=502, detail="Upstream returned an empty response (possibly rate limited), please retry later (上游返回空响应（可能触发限流），请稍后重试)")
     except Exception as e:
         _record(0, success=False)
-        pool.mark_error(acq.acct, str(e))
+        pool.mark_error(acq.acct, str(e), lease=getattr(acq, "_lease_id", None))
         raise
     finally:
         acq.release()
@@ -1338,7 +1347,7 @@ async def _anthropic_stream(msg_id: str, prompt: str, tool_names: list[str],
                 if cache_key:
                     SESSION_CACHE.invalidate(cache_key)
             else:
-                pool.mark_error(acq.acct, str(e))
+                pool.mark_error(acq.acct, str(e), lease=getattr(acq, "_lease_id", None))
             raise
         finally:
             acq.release()
@@ -1399,7 +1408,7 @@ def _handle_nonstream(proxy_id: str, prompt: str, tools: list[ToolDef] | None = 
         )
     except UpstreamHintError as e:
         _record(0, success=False)
-        pool.mark_error(acq.acct, str(e))
+        pool.mark_error(acq.acct, str(e), lease=getattr(acq, "_lease_id", None))
         raise HTTPException(status_code=502, detail=str(e))
     except UpstreamEmptyError as e:
         # Transient empty responses (stale pooled connection / upstream
@@ -1410,7 +1419,7 @@ def _handle_nonstream(proxy_id: str, prompt: str, tools: list[ToolDef] | None = 
         raise HTTPException(status_code=502, detail="Upstream returned an empty response (possibly rate limited), please retry later (上游返回空响应（可能触发限流），请稍后重试)")
     except Exception as e:
         _record(0, success=False)
-        pool.mark_error(acq.acct, str(e))
+        pool.mark_error(acq.acct, str(e), lease=getattr(acq, "_lease_id", None))
         raise
     finally:
         acq.release()
@@ -1612,7 +1621,7 @@ async def _handle_stream(proxy_id: str, prompt: str, tools: list[ToolDef] | None
                 if cache_key:
                     SESSION_CACHE.invalidate(cache_key)
             else:
-                pool.mark_error(acq.acct, str(e))
+                pool.mark_error(acq.acct, str(e), lease=getattr(acq, "_lease_id", None))
             log.exception("openai_stream_failed")
             # Emit a uniform error frame to the client, then [DONE] so the
             # client SDK doesn't see a truncated stream.
@@ -1729,7 +1738,9 @@ def _responses_record(elapsed, success):
 app.include_router(create_responses_router(
     store=lambda: RESPONSE_STORE, acquire=lambda parent, cancel_event=None: _call_acquire_response(parent, cancel_event),
     authenticate=_responses_auth, scope=_cache_scope, controls=_responses_controls, model=lambda: MODEL_NAME,
-    mark_error=lambda acquired, error: pool.mark_error(acquired.acct, str(error)),
+    mark_error=lambda acquired, error: pool.mark_error(
+        acquired.acct, str(error), lease=getattr(acquired, "_lease_id", None)
+    ),
     record=_responses_record))
 
 

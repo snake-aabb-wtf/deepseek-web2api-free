@@ -214,3 +214,9 @@ def test_background_delete_skips_cached_session(isolated_pool, monkeypatch):
     assert response.status_code == 200
     assert server.wait_upstream_session_cleanup()
     assert deleted == []
+
+
+@pytest.mark.parametrize("raw", ["inf", "-inf", "nan", "Inf", "+Infinity"])
+def test_nonfinite_acquire_wait_falls_back_to_default(monkeypatch, raw):
+    monkeypatch.setenv("ACCOUNT_ACQUIRE_WAIT_SECONDS", raw)
+    assert server._account_acquire_wait_seconds() == 30.0

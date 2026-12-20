@@ -140,6 +140,12 @@ def test_background_recover_does_not_spawn_duplicate_threads(clean_env, monkeypa
     time.sleep(0.05)
     assert started == [account.id]
     release.set()
+    # Failed probes keep the account in `_recovering` across backoff so a
+    # concurrent mark_error() cannot start a second short-delay probe.
+    time.sleep(0.05)
+    assert started == [account.id]
+    assert account.id in pool._recovering
+    pool.remove_by_id(account.id)
     assert _wait_until(lambda: account.id not in pool._recovering)
 
 
@@ -369,3 +375,121 @@ def test_acquire_wait_returns_immediately_when_empty_or_error(clean_env):
     started = time.time()
     assert pool.acquire_wait(timeout=1.0) is None
     assert time.time() - started < 0.3
+
+
+def test_stale_release_does_not_free_later_holder(clean_env, monkeypatch):
+    pool = _pool()
+    account = pool.add(token="lease-token", cookies="lease-cookie", email="lease")
+    monkeypatch.setattr(pool, "check_health", lambda acct: True)
+
+    first = pool.acquire()
+    first_lease = first.lease_id
+    pool.mark_error(first, "request-1 failed", lease=first_lease)
+    assert _wait_until(lambda: account.state == "idle")
+
+    second = pool.acquire()
+    assert second is account
+    assert account.state == "busy"
+    second_lease = second.lease_id
+    assert second_lease != first_lease
+
+    pool.release(first, lease=first_lease)
+    assert account.state == "busy"
+    assert pool.acquire() is None
+
+    pool.mark_error(first, "stale mark", lease=first_lease)
+    assert account.state == "busy"
+
+    pool.release(second, lease=second_lease)
+    assert account.state == "idle"
+    third = pool.acquire()
+    assert third is account
+    pool.release(third, lease=third.lease_id)
+
+
+def test_release_without_lease_keeps_legacy_direct_call(clean_env):
+    pool = _pool()
+    account = pool.add(token="legacy-token", cookies="legacy-cookie", email="legacy")
+    acquired = pool.acquire()
+    assert acquired is account
+    pool.release(acquired)
+    assert account.state == "idle"
+
+
+def test_remove_stops_scheduled_background_recovery(clean_env, monkeypatch):
+    clean_env.setenv("ACCOUNT_RECOVERY_DELAY_SECONDS", "0.4")
+    pool = _pool()
+    account = pool.add(token="remove-token", cookies="remove-cookie", email="remove")
+    probes = []
+
+    def record_probe(acct):
+        probes.append(acct.id)
+        return False
+
+    monkeypatch.setattr(pool, "check_health", record_probe)
+    pool.mark_error(account, "fail-0")
+    assert account.id in pool._recovering
+    assert pool.remove_by_id(account.id) is True
+    assert account.id not in pool._recovering
+    time.sleep(0.6)
+    assert probes == []
+    assert account.id not in pool._recovering
+    assert pool.get_all() == []
+
+
+def test_remove_stops_active_background_recovery(clean_env, monkeypatch):
+    pool = _pool()
+    account = pool.add(token="active-token", cookies="active-cookie", email="active")
+    probes = []
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocked_health(acct):
+        probes.append(acct.id)
+        entered.set()
+        release.wait(2)
+        return False
+
+    monkeypatch.setattr(pool, "check_health", blocked_health)
+    pool.mark_error(account, "fail-0")
+    assert entered.wait(2)
+    assert account.id in pool._recovering
+    assert pool.remove_by_id(account.id) is True
+    assert account.id not in pool._recovering
+    release.set()
+    time.sleep(0.2)
+    assert probes == [account.id]
+    assert account.id not in pool._recovering
+
+
+def test_mark_error_during_recovery_backoff_does_not_spawn_duplicate(clean_env, monkeypatch):
+    pool = _pool()
+    account = pool.add(token="backoff-token", cookies="backoff-cookie", email="backoff")
+    started = []
+    first_done = threading.Event()
+
+    def failing_health(acct):
+        started.append(acct.id)
+        first_done.set()
+        return False
+
+    monkeypatch.setattr(pool, "check_health", failing_health)
+    monkeypatch.setattr("account_pool._recovery_retry_delay_seconds", lambda error_count: 0.4)
+
+    pool.mark_error(account, "fail-0")
+    assert first_done.wait(2)
+    assert _wait_until(lambda: len(started) == 1)
+    assert account.id in pool._recovering
+    pool.mark_error(account, "fail-during-backoff")
+    time.sleep(0.1)
+    assert started == [account.id]
+    pool.remove_by_id(account.id)
+    assert _wait_until(lambda: account.id not in pool._recovering)
+
+
+@pytest.mark.parametrize("raw", ["inf", "-inf", "nan", "Inf", "+Infinity"])
+def test_nonfinite_recovery_delay_falls_back_to_default(monkeypatch, raw):
+    from account_pool import _recovery_delay_seconds
+
+    monkeypatch.setenv("ACCOUNT_RECOVERY_DELAY_SECONDS", raw)
+    assert _recovery_delay_seconds() == 0.5

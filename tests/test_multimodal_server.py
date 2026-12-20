@@ -31,7 +31,7 @@ def backend(monkeypatch):
     monkeypatch.setattr(server, 'SESSION_CACHE', SessionCache(ttl=60))
     monkeypatch.setattr(server, '_acquire', lambda cache_key=None: server.AcquiredAccount(account, cache_key))
     monkeypatch.setattr(server.AcquiredAccount, 'release', lambda self: released.append(True))
-    monkeypatch.setattr(server.pool, 'mark_error', lambda *a: poisoned.append(a))
+    monkeypatch.setattr(server.pool, 'mark_error', lambda *a, **k: poisoned.append(a))
     return SimpleNamespace(uploads=uploads, calls=calls, released=released, poisoned=poisoned, files=files)
 
 

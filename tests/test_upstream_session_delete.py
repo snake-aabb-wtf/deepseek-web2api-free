@@ -39,7 +39,7 @@ def isolated_runtime(tmp_path, monkeypatch):
 
 
 def _quiet_pool(monkeypatch):
-    monkeypatch.setattr(server.pool, "release", lambda acct: None)
+    monkeypatch.setattr(server.pool, "release", lambda acct, lease=None: None)
     monkeypatch.setattr(server._UPSTREAM_LIMITER, "release", lambda: None)
 
 
@@ -531,3 +531,44 @@ def test_health_check_deletes_only_its_probe(monkeypatch, tmp_path):
     assert pool.check_health(account) is True
     assert deleted == [("forget", ["probe-1"])]
     assert REGISTRY.owner("probe-1") is None
+
+
+def test_session_delete_overflow_does_not_decrement_pending(monkeypatch):
+    ran = []
+    monkeypatch.setattr(
+        server, "_delete_upstream_sessions_now", lambda *a, **k: ran.append(True)
+    )
+    with server._SESSION_DELETE_LOCK:
+        previous = server._SESSION_DELETE_PENDING
+        server._SESSION_DELETE_PENDING = server._SESSION_DELETE_MAX_PENDING
+    try:
+        server._schedule_upstream_session_cleanup(object(), object(), ["sess-overflow"])
+        assert ran == [True]
+        with server._SESSION_DELETE_LOCK:
+            assert server._SESSION_DELETE_PENDING == server._SESSION_DELETE_MAX_PENDING
+    finally:
+        with server._SESSION_DELETE_LOCK:
+            server._SESSION_DELETE_PENDING = previous
+
+
+def test_session_delete_submit_failure_decrements_once(monkeypatch):
+    ran = []
+    monkeypatch.setattr(
+        server, "_delete_upstream_sessions_now", lambda *a, **k: ran.append(True)
+    )
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("submit failed")
+
+    monkeypatch.setattr(server._SESSION_DELETE_EXECUTOR, "submit", boom)
+    with server._SESSION_DELETE_LOCK:
+        previous = server._SESSION_DELETE_PENDING
+        server._SESSION_DELETE_PENDING = 1
+    try:
+        server._schedule_upstream_session_cleanup(object(), object(), ["sess-submit"])
+        assert ran == [True]
+        with server._SESSION_DELETE_LOCK:
+            assert server._SESSION_DELETE_PENDING == 1
+    finally:
+        with server._SESSION_DELETE_LOCK:
+            server._SESSION_DELETE_PENDING = previous

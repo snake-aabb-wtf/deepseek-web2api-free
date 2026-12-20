@@ -7,6 +7,7 @@ panel-managed accounts.
 """
 import hashlib
 import json
+import math
 import os
 import secrets
 import tempfile
@@ -47,11 +48,19 @@ _RECOVER_FLAG_DISABLED = os.environ.get("DISABLE_AUTO_RECOVER", "").lower() in {
 }
 
 
-def _recovery_delay_seconds() -> float:
+def _finite_env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, str(default))
     try:
-        return max(0.0, float(os.environ.get("ACCOUNT_RECOVERY_DELAY_SECONDS", "0.5") or 0.5))
-    except ValueError:
-        return 0.5
+        value = float(raw if raw not in (None, "") else default)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(value):
+        return default
+    return value
+
+
+def _recovery_delay_seconds() -> float:
+    return max(0.0, _finite_env_float("ACCOUNT_RECOVERY_DELAY_SECONDS", 0.5))
 
 
 def _recovery_retry_delay_seconds(error_count: int) -> float:
@@ -108,6 +117,7 @@ class Account:
     error_count: int = 0
     last_error: str = ""
     last_used: float = 0.0
+    lease_id: int = 0
     _adapter: Optional[DeepSeekAdapter] = field(default=None, repr=False)
 
     @property
@@ -327,6 +337,7 @@ class AccountPool:
                 self._accounts.pop(idx)
                 if self._next_idx >= len(self._accounts):
                     self._next_idx = 0
+                self._recovering.discard(account_id)
                 self._save_persisted_accounts_locked()
                 self._cond.notify_all()
                 return True
@@ -369,18 +380,27 @@ class AccountPool:
             self._next_idx += 1
             acct = self._accounts[idx]
             if acct.state == "idle":
-                acct.state = "busy"
-                acct.last_used = time.time()
+                self._begin_lease_locked(acct)
                 return acct
         return None
 
     def _acquire_by_id_locked(self, account_id: str) -> Optional[Account]:
         for acct in self._accounts:
             if acct.id == account_id and acct.state == "idle":
-                acct.state = "busy"
-                acct.last_used = time.time()
+                self._begin_lease_locked(acct)
                 return acct
         return None
+
+    def _begin_lease_locked(self, acct: Account) -> None:
+        acct.state = "busy"
+        acct.lease_id += 1
+        acct.last_used = time.time()
+
+    def _lease_matches_locked(self, acct: Account, lease) -> bool:
+        return lease is None or acct.lease_id == lease
+
+    def _account_in_pool_locked(self, acct: Account) -> bool:
+        return any(item is acct for item in self._accounts)
 
     def _has_busy_locked(self) -> bool:
         return any(acct.state == "busy" for acct in self._accounts)
@@ -461,9 +481,17 @@ class AccountPool:
                 slice_timeout = min(remaining, 0.1) if cancel_event is not None else remaining
                 self._cond.wait(timeout=slice_timeout)
 
-    def release(self, acct: Account):
-        """Mark account back to idle unless it was already marked as error."""
+    def release(self, acct: Account, lease=None):
+        """Mark account back to idle unless it was already marked as error.
+
+        ``lease`` is the acquisition token from the matching ``acquire()``.
+        A stale release from an earlier holder is ignored so it cannot free
+        an account that a later request already owns. ``lease=None`` keeps
+        the historical direct-call behaviour used by tests and admin helpers.
+        """
         with self._lock:
+            if not self._lease_matches_locked(acct, lease):
+                return
             if acct.state == "busy":
                 acct.state = "idle"
                 self._cond.notify_all()
@@ -487,15 +515,20 @@ class AccountPool:
                 self._recovering.discard(acct.id)
             raise
 
-    def mark_error(self, acct: Account, error_msg: str = ""):
+    def mark_error(self, acct: Account, error_msg: str = "", lease=None):
         """Mark an account as `error` and schedule a delayed recovery probe.
 
         A single failure used to leave the account in ``error`` forever:
         recovery only started at error_count >= 3, but an error account is
         never acquired again so the counter could not climb. The first error
         now schedules the same deduplicated background probe.
+
+        When ``lease`` is given, a stale holder cannot mark a later request's
+        acquisition as failed.
         """
         with self._lock:
+            if not self._lease_matches_locked(acct, lease):
+                return
             acct.state = "error"
             acct.error_count += 1
             acct.last_error = error_msg
@@ -515,9 +548,9 @@ class AccountPool:
             if delay:
                 time.sleep(delay)
             with self._lock:
-                fingerprint = acct.fingerprint
-                if acct.state != "error" or acct.fingerprint != fingerprint:
+                if not self._account_in_pool_locked(acct) or acct.state != "error":
                     return
+                fingerprint = acct.fingerprint
             ok = self.check_health(acct)
             if ok:
                 with self._lock:
@@ -525,16 +558,18 @@ class AccountPool:
                     # account to idle; a concurrent acquire may also have
                     # marked it busy. Reset only while this probe still owns
                     # the error state, and do it under the same lock hold.
-                    if acct.fingerprint == fingerprint and acct.state == "error":
+                    if (self._account_in_pool_locked(acct)
+                            and acct.fingerprint == fingerprint
+                            and acct.state == "error"):
                         self._mark_recovered_locked(acct)
             else:
                 with self._lock:
                     retry = (
-                        not _RECOVER_FLAG_DISABLED
+                        self._account_in_pool_locked(acct)
+                        and not _RECOVER_FLAG_DISABLED
                         and acct.state == "error"
                         and acct.fingerprint == fingerprint
                     )
-                    error_count = acct.error_count
             log.info(
                 "background_recover_finished",
                 extra={"id": acct.id, "ok": ok, "error": acct.last_error},
@@ -548,20 +583,31 @@ class AccountPool:
             should_retry = False
             retry_delay = 0.0
             with self._lock:
-                self._recovering.discard(acct.id)
-                if retry and acct.state == "error":
+                if (retry and self._account_in_pool_locked(acct)
+                        and acct.state == "error"):
+                    # Keep the id in `_recovering` across the backoff sleep so
+                    # a concurrent mark_error() cannot start a second probe.
                     should_retry = True
                     retry_delay = _recovery_retry_delay_seconds(acct.error_count)
+                else:
+                    self._recovering.discard(acct.id)
             if should_retry:
                 if retry_delay:
                     time.sleep(retry_delay)
+                start = False
                 with self._lock:
-                    start = acct.state == "error" and self._schedule_recover_locked(acct)
+                    if (self._account_in_pool_locked(acct)
+                            and acct.state == "error"
+                            and not _RECOVER_FLAG_DISABLED):
+                        start = True
+                    else:
+                        self._recovering.discard(acct.id)
                 if start:
                     try:
                         self._start_recover_thread(acct)
                     except Exception:
-                        pass
+                        with self._lock:
+                            self._recovering.discard(acct.id)
 
     def _mark_recovered_locked(self, acct: Account) -> None:
         acct.state = "idle"

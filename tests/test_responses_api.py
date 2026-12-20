@@ -30,7 +30,7 @@ def backend(monkeypatch):
     monkeypatch.setattr(server, 'RESPONSE_STORE', ResponseStore(), raising=False)
     monkeypatch.setattr(server, '_acquire_response', lambda parent: server.AcquiredAccount(account), raising=False)
     monkeypatch.setattr(server.AcquiredAccount, 'release', lambda self: releases.append(True))
-    monkeypatch.setattr(server.pool, 'mark_error', lambda *args: None)
+    monkeypatch.setattr(server.pool, 'mark_error', lambda *args, **kwargs: None)
     return SimpleNamespace(calls=calls, uploads=uploads, releases=releases, state=state, account=account)
 
 

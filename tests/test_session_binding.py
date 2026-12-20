@@ -87,7 +87,7 @@ def test_acquire_prefers_the_account_bound_to_cached_session(monkeypatch):
         def acquire(self):
             raise AssertionError("should not round-robin a cached conversation")
 
-        def release(self, account):
+        def release(self, account, lease=None):
             self.released = account.id
 
     cache = SessionCache(ttl=60)

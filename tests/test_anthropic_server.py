@@ -65,7 +65,7 @@ def test_anthropic_nonstream_marks_protocol_hint_as_bad_gateway(monkeypatch):
     monkeypatch.setattr(
         server.pool,
         "mark_error",
-        lambda account, message: marked.append((account, message)),
+        lambda account, message, lease=None: marked.append((account, message)),
     )
 
     with pytest.raises(HTTPException) as exc_info:
