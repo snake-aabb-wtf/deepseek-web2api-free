@@ -51,6 +51,8 @@ def test_anthropic_nonstream_maps_upstream_errors(monkeypatch, error, status_cod
         )
 
     assert exc_info.value.status_code == status_code
+    if status_code == 429:
+        assert exc_info.value.headers["Retry-After"]
     assert acquired.released is True
 
 

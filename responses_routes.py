@@ -35,7 +35,10 @@ def create_responses_router(*, store, acquire, authenticate, scope, controls, mo
         except Exception as error:
             error = public_error(error)
             if trace is not None: trace.finish('failed',error.code)
-            return JSONResponse(error.payload(), status_code=error.status)
+            response_headers = dict(getattr(error, 'headers', None) or {})
+            if error.status in (429, 503) and 'Retry-After' not in response_headers:
+                response_headers['Retry-After'] = '5'
+            return JSONResponse(error.payload(), status_code=error.status, headers=response_headers)
 
     @router.get('/v1/responses/{response_id}')
     async def retrieve(response_id: str, request: Request):
@@ -83,8 +86,12 @@ def create_responses_router(*, store, acquire, authenticate, scope, controls, mo
                     acquired.seed_image_files(parent['files'])
                 return ChatService.prepare(acquired, prompt, attachments, thinking=options['thinking_enabled'],
                     model_type=options['model_type'], replay_digests=digests, observer=trace.observe)
-            def acquire_observed():
-                with phase(trace.observe, 'account_wait'): return acquire(parent)
+            def acquire_observed(cancel_event=None):
+                with phase(trace.observe, 'account_wait'):
+                    try:
+                        return acquire(parent, cancel_event)
+                    except TypeError:
+                        return acquire(parent)
             acquired, turn = await prepare_account(acquire_observed, prepare, mark_error)
             response_id, created, started = identifier('resp'), time.time(), time.monotonic()
             trace.bind(response_id)

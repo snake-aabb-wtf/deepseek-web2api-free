@@ -4,6 +4,7 @@ Supports streaming, tool calling (via DSML prompt injection), content parts, and
 the thinking / search capabilities (DeepSeek merged its quick and expert modes,
 so ``thinking_enabled`` is the only model-behaviour switch left).
 """
+import atexit
 import json
 import os
 import sys
@@ -12,6 +13,7 @@ import time
 import uuid
 import hashlib
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional, Union, Any
 
 import uvicorn
@@ -744,48 +746,122 @@ class AcquiredAccount:
         if self._released:
             return
         self._released = True
-        # The client response is already produced (non-stream body is built
-        # from captured text; stream chunks were yielded). Cleanup must not
-        # change that outcome, including when the client has disconnected.
-        try:
-            self._finish_upstream_sessions()
-        except Exception:
-            log.warning(
-                "upstream_session_delete_failed",
-                extra={"error": "release", "count": len(self._created_session_ids)},
-            )
+        # Free the account slot and concurrency limiter before the optional
+        # upstream delete, which can take up to 15s. The delete worker
+        # re-checks cache/in-use state so a follow-up turn cannot lose its
+        # live session.
         setter = getattr(self.adapter, "set_session_created_callback", None)
         if callable(setter):
             try:
                 setter(None)
             except Exception:
                 pass
+        pending = []
+        try:
+            pending = self._sessions_pending_delete()
+        except Exception:
+            pending = list(self._created_session_ids)
         for session_id in list(self._in_use_ids):
             REGISTRY.unmark_in_use(session_id)
         self._in_use_ids.clear()
         pool.release(self.acct)
         _UPSTREAM_LIMITER.release()
+        if pending:
+            _schedule_upstream_session_cleanup(self.adapter, self.acct, pending)
 
 
-def _acquire(cache_key: str | None = None) -> AcquiredAccount:
+def _account_acquire_wait_seconds() -> float:
+    try:
+        return max(0.0, float(os.environ.get("ACCOUNT_ACQUIRE_WAIT_SECONDS", "30") or 30))
+    except ValueError:
+        return 30.0
+
+
+def _retry_after_seconds(kind: str = "busy") -> str:
+    if kind == "rate":
+        return "5"
+    wait = _account_acquire_wait_seconds()
+    if kind == "busy":
+        return str(max(1, int(wait) if wait >= 1 else 1))
+    return "5"
+
+
+def _pool_unavailable_http() -> HTTPException:
+    stats_fn = getattr(pool, "stats", None)
+    stats = stats_fn() if callable(stats_fn) else {"total": 0, "idle": 0, "busy": 0, "error": 0}
+    if stats.get("total", 0) <= 0:
+        detail = "No accounts configured"
+        kind = "empty"
+    elif stats.get("busy", 0) <= 0 and stats.get("error", 0) >= stats.get("total", 0):
+        detail = "All accounts are in error state"
+        kind = "error"
+    else:
+        detail = "All accounts busy, try again later"
+        kind = "busy"
+    return HTTPException(
+        status_code=503,
+        detail=detail,
+        headers={"Retry-After": _retry_after_seconds(kind)},
+    )
+
+
+def _acquire_pool_account(cache_key: str | None = None, cancel_event=None):
+    wait = _account_acquire_wait_seconds()
+    cached = SESSION_CACHE.get(cache_key) if cache_key else None
+    # Keep a cached conversation on its creating account whenever it is
+    # available.  If it is busy/error, safely start a fresh conversation
+    # on the next idle account rather than crossing credentials.
+    acct = pool.acquire_by_id(cached.account_id) if cached and cached.account_id else None
+    if acct is None:
+        acquire_wait = getattr(pool, "acquire_wait", None)
+        if callable(acquire_wait):
+            acct = acquire_wait(timeout=wait, cancel_event=cancel_event)
+        else:
+            acct = pool.acquire()
+    return acct
+
+
+def _acquire_limiter_slot(wait: float, cancel_event=None) -> bool:
+    """Wait for an upstream slot without hanging forever or ignoring cancel."""
+    try:
+        wait = max(0.0, float(wait or 0.0))
+    except (TypeError, ValueError):
+        wait = 0.0
+    deadline = time.monotonic() + wait
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            return False
+        remaining = deadline - time.monotonic()
+        if wait <= 0:
+            return _UPSTREAM_LIMITER.acquire(blocking=False)
+        if remaining <= 0:
+            return False
+        slice_timeout = min(remaining, 0.1) if cancel_event is not None else remaining
+        if _UPSTREAM_LIMITER.acquire(timeout=slice_timeout):
+            return True
+        if cancel_event is None:
+            return False
+
+
+def _acquire(cache_key: str | None = None, cancel_event=None) -> AcquiredAccount:
     # Global upstream concurrency cap (e.g. coding agents spawning parallel
     # sub-agents). Wait for a slot before grabbing a pool account so queued
     # requests don't hold accounts busy.
-    _UPSTREAM_LIMITER.acquire()
+    wait = _account_acquire_wait_seconds()
+    if not _acquire_limiter_slot(wait, cancel_event=cancel_event):
+        raise HTTPException(
+            status_code=503,
+            detail="Upstream concurrency limit reached, try again later",
+            headers={"Retry-After": _retry_after_seconds("busy")},
+        )
     try:
-        cached = SESSION_CACHE.get(cache_key) if cache_key else None
-        # Keep a cached conversation on its creating account whenever it is
-        # available.  If it is busy/error, safely start a fresh conversation
-        # on the next idle account rather than crossing credentials.
-        acct = pool.acquire_by_id(cached.account_id) if cached and cached.account_id else None
-        if acct is None:
-            acct = pool.acquire()
+        acct = _acquire_pool_account(cache_key=cache_key, cancel_event=cancel_event)
     except Exception:
         _UPSTREAM_LIMITER.release()
         raise
     if acct is None:
         _UPSTREAM_LIMITER.release()
-        raise HTTPException(status_code=503, detail="All accounts busy, try again later")
+        raise _pool_unavailable_http()
     return AcquiredAccount(acct, cache_key=cache_key)
 
 
@@ -797,6 +873,98 @@ def _upstream_limit_from_env() -> int:
 
 
 _UPSTREAM_LIMITER = threading.BoundedSemaphore(_upstream_limit_from_env())
+_SESSION_DELETE_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="upstream-delete")
+
+
+def _shutdown_session_delete_executor() -> None:
+    try:
+        _SESSION_DELETE_EXECUTOR.shutdown(wait=False, cancel_futures=False)
+    except Exception:
+        pass
+
+
+atexit.register(_shutdown_session_delete_executor)
+_SESSION_DELETE_LOCK = threading.Lock()
+_SESSION_DELETE_PENDING = 0
+_SESSION_DELETE_MAX_PENDING = 32
+
+
+def _session_still_protected(session_id: str) -> bool:
+    if not session_id:
+        return True
+    if REGISTRY.in_use(session_id):
+        return True
+    contains = getattr(SESSION_CACHE, "contains_session", None)
+    if callable(contains) and contains(session_id):
+        return True
+    return False
+
+
+def _delete_upstream_sessions_now(adapter, acct, session_ids: list[str]) -> None:
+    pending = [session_id for session_id in session_ids if not _session_still_protected(session_id)]
+    if not pending:
+        return
+    if not auto_delete_upstream_sessions():
+        REGISTRY.forget(pending)
+        forget = getattr(adapter, "forget_created_sessions", None)
+        if callable(forget):
+            forget(pending)
+        return
+    deleter = getattr(adapter, "delete_chat_sessions", None)
+    if not callable(deleter):
+        return
+    deleter(pending, account_id=getattr(acct, "id", None))
+
+
+def _schedule_upstream_session_cleanup(adapter, acct, session_ids: list[str]) -> None:
+    global _SESSION_DELETE_PENDING
+    snapshot = [session_id for session_id in session_ids if session_id]
+    if not snapshot:
+        return
+
+    def _run():
+        global _SESSION_DELETE_PENDING
+        try:
+            _delete_upstream_sessions_now(adapter, acct, snapshot)
+        except Exception:
+            log.warning(
+                "upstream_session_delete_failed",
+                extra={"error": "release", "count": len(snapshot)},
+            )
+        finally:
+            with _SESSION_DELETE_LOCK:
+                _SESSION_DELETE_PENDING = max(0, _SESSION_DELETE_PENDING - 1)
+
+    with _SESSION_DELETE_LOCK:
+        if _SESSION_DELETE_PENDING >= _SESSION_DELETE_MAX_PENDING:
+            # Bound the queue: drop onto the same worker only when capacity
+            # remains, otherwise run inline after the slot is already free.
+            overflow = True
+        else:
+            _SESSION_DELETE_PENDING += 1
+            overflow = False
+    if overflow:
+        _run()
+        return
+    try:
+        _SESSION_DELETE_EXECUTOR.submit(_run)
+    except Exception:
+        with _SESSION_DELETE_LOCK:
+            _SESSION_DELETE_PENDING = max(0, _SESSION_DELETE_PENDING - 1)
+        _run()
+
+
+def wait_upstream_session_cleanup(timeout: float = 5.0) -> bool:
+    """Test helper: wait until queued upstream session deletes finish."""
+    deadline = time.time() + max(0.0, timeout)
+    while time.time() < deadline:
+        with _SESSION_DELETE_LOCK:
+            pending = _SESSION_DELETE_PENDING
+        if pending <= 0:
+            return True
+        time.sleep(0.01)
+    with _SESSION_DELETE_LOCK:
+        return _SESSION_DELETE_PENDING <= 0
 
 
 def _cache_scope(request: Request) -> str:
@@ -1057,7 +1225,13 @@ async def messages(req: AnthropicRequest, request: Request):
 
 
 async def _prepare_stream_account(prompt, attachments, cache_key, thinking, model_type):
-    return await prepare_account(lambda: _acquire(cache_key=cache_key),
+    def acquire_for_stream(cancel_event=None):
+        try:
+            return _acquire(cache_key=cache_key, cancel_event=cancel_event)
+        except TypeError:
+            return _acquire(cache_key=cache_key)
+
+    return await prepare_account(acquire_for_stream,
         lambda acquired: prepare_turn(acquired, prompt, attachments, thinking=thinking,
                                       model_type=model_type or DEFAULT_MODEL_TYPE),
         lambda acquired, error: pool.mark_error(acquired.acct, str(error)), runner=run_in_threadpool)
@@ -1096,6 +1270,7 @@ def _anthropic_nonstream(msg_id: str, prompt: str, tool_names: list[str],
         raise HTTPException(
             status_code=429,
             detail=f"Upstream rate limited: {e.args[0] if e.args else 'too many requests'}, please retry later (上游限流，请稍后重试)",
+            headers={"Retry-After": _retry_after_seconds("rate")},
         )
     except UpstreamHintError as e:
         _record(0, success=False)
@@ -1217,7 +1392,11 @@ def _handle_nonstream(proxy_id: str, prompt: str, tools: list[ToolDef] | None = 
         _record(0, success=False)
         if cache_key:
             SESSION_CACHE.invalidate(cache_key)
-        raise HTTPException(status_code=429, detail=f"Upstream rate limited: {e.args[0] if e.args else 'too many requests'}, please retry later (上游限流，请稍后重试)")
+        raise HTTPException(
+            status_code=429,
+            detail=f"Upstream rate limited: {e.args[0] if e.args else 'too many requests'}, please retry later (上游限流，请稍后重试)",
+            headers={"Retry-After": _retry_after_seconds("rate")},
+        )
     except UpstreamHintError as e:
         _record(0, success=False)
         pool.mark_error(acq.acct, str(e))
@@ -1500,19 +1679,35 @@ from responses_routes import create_responses_router
 RESPONSE_STORE = ResponseStore()
 
 
-def _acquire_response(parent):
-    if parent is None:
-        return _acquire()
-    _UPSTREAM_LIMITER.acquire()
+def _call_acquire_response(parent, cancel_event=None):
     try:
-        account = pool.acquire_by_id(parent['account_id'])
+        return _acquire_response(parent, cancel_event)
+    except TypeError:
+        return _acquire_response(parent)
+
+
+def _acquire_response(parent, cancel_event=None):
+    if parent is None:
+        return _acquire(cancel_event=cancel_event)
+    wait = _account_acquire_wait_seconds()
+    if not _acquire_limiter_slot(wait, cancel_event=cancel_event):
+        raise ResponseError('Upstream concurrency limit reached, try again later',
+                            503, 'response_context_unavailable',
+                            headers={"Retry-After": _retry_after_seconds("busy")})
+    try:
+        acquire_wait = getattr(pool, "acquire_by_id_wait", None)
+        if callable(acquire_wait):
+            account = acquire_wait(parent['account_id'], timeout=wait, cancel_event=cancel_event)
+        else:
+            account = pool.acquire_by_id(parent['account_id'])
     except BaseException:
         _UPSTREAM_LIMITER.release()
         raise
     if account is None:
         _UPSTREAM_LIMITER.release()
         raise ResponseError('Response account is busy or unavailable; retry or resend complete input',
-                            503, 'response_context_unavailable')
+                            503, 'response_context_unavailable',
+                            headers={"Retry-After": _retry_after_seconds("busy")})
     return AcquiredAccount(account)
 
 
@@ -1532,7 +1727,7 @@ def _responses_record(elapsed, success):
 
 
 app.include_router(create_responses_router(
-    store=lambda: RESPONSE_STORE, acquire=lambda parent: _acquire_response(parent),
+    store=lambda: RESPONSE_STORE, acquire=lambda parent, cancel_event=None: _call_acquire_response(parent, cancel_event),
     authenticate=_responses_auth, scope=_cache_scope, controls=_responses_controls, model=lambda: MODEL_NAME,
     mark_error=lambda acquired, error: pool.mark_error(acquired.acct, str(error)),
     record=_responses_record))

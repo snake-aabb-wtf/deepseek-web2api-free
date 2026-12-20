@@ -16,6 +16,7 @@ def clean_env(monkeypatch, tmp_path):
         "DEEPSEEK_JITTER_SECS", "DEEPSEEK_RATE_LIMIT_RETRY_DELAYS",
     ]:
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("ACCOUNT_RECOVERY_DELAY_SECONDS", "0")
     for i in range(1, 6):
         for suffix in ["TOKEN", "COOKIES", "EMAIL", "PROXY"]:
             monkeypatch.delenv(f"DEEPSEEK_{suffix}_{i}", raising=False)
@@ -108,8 +109,7 @@ def test_background_recover_restores_healthy_account_to_idle(clean_env, monkeypa
     account = pool.add(token="recover-token", cookies="recover-cookie", email="recover")
     monkeypatch.setattr(pool, "check_health", lambda acct: True)
 
-    for i in range(3):
-        pool.mark_error(account, f"fail-{i}")
+    pool.mark_error(account, "fail-0")
 
     assert _wait_until(lambda: account.state == "idle")
     assert account.error_count == 0
@@ -132,7 +132,8 @@ def test_background_recover_does_not_spawn_duplicate_threads(clean_env, monkeypa
 
     monkeypatch.setattr(pool, "check_health", blocked_health)
 
-    for i in range(5):
+    pool.mark_error(account, "fail-0")
+    for i in range(1, 5):
         pool.mark_error(account, f"fail-{i}")
 
     assert _wait_until(lambda: len(started) == 1)
@@ -192,8 +193,7 @@ def test_background_recover_does_not_clobber_concurrent_acquire(clean_env, monke
     monkeypatch.setattr(pool, "check_health", healthy)
     pool._lock = _GapLock(pool._lock, on_release)
 
-    for i in range(3):
-        pool.mark_error(account, f"fail-{i}")
+    pool.mark_error(account, "fail-0")
 
     assert _wait_until(lambda: account.id not in pool._recovering)
     # The recovery reset now happens under the same lock as the state check,
@@ -219,8 +219,7 @@ def test_background_recover_reset_holds_pool_lock(clean_env, monkeypatch):
 
     monkeypatch.setattr(pool, "check_health", lambda acct: True)
     monkeypatch.setattr(pool, "_mark_recovered_locked", wrapped)
-    for i in range(3):
-        pool.mark_error(account, f"fail-{i}")
+    pool.mark_error(account, "fail-0")
     assert _wait_until(lambda: account.state == "idle")
     assert held == [True]
 
@@ -237,10 +236,8 @@ def test_failed_recover_thread_start_clears_recovering(clean_env, monkeypatch):
         return real_start(self)
 
     monkeypatch.setattr(threading.Thread, "start", boom)
-    pool.mark_error(account, "fail-0")
-    pool.mark_error(account, "fail-1")
     with pytest.raises(RuntimeError, match="thread start failed"):
-        pool.mark_error(account, "fail-2")
+        pool.mark_error(account, "fail-0")
     assert account.id not in pool._recovering
 
 
@@ -256,8 +253,7 @@ def test_credential_update_during_recovery_is_respected(clean_env, monkeypatch):
         return False
 
     monkeypatch.setattr(pool, "check_health", stale_health)
-    for i in range(3):
-        pool.mark_error(account, f"fail-{i}")
+    pool.mark_error(account, "fail-0")
     assert entered.wait(2)
 
     pool.update(account.id, token="new-token", cookies="new-cookie")
@@ -293,3 +289,83 @@ def test_health_check_closes_temporary_adapter(clean_env, monkeypatch):
     account = pool.add(token="health-token", cookies="health-cookie", email="health")
     assert pool.check_health(account) is True
     assert closed == ["health-token"]
+
+
+def test_single_mark_error_schedules_recovery(clean_env, monkeypatch):
+    pool = _pool()
+    account = pool.add(token="once-token", cookies="once-cookie", email="once")
+    probe_started = threading.Event()
+    allow_probe = threading.Event()
+
+    def blocked_health(acct):
+        probe_started.set()
+        allow_probe.wait(2)
+        return True
+
+    monkeypatch.setattr(pool, "check_health", blocked_health)
+
+    pool.mark_error(account, "transient challenge")
+
+    assert account.state == "error"
+    assert account.error_count == 1
+    assert probe_started.wait(2)
+    allow_probe.set()
+    assert _wait_until(lambda: account.state == "idle")
+    assert account.error_count == 0
+    acquired = pool.acquire()
+    assert acquired is account
+    pool.release(acquired)
+
+
+def test_acquire_wait_succeeds_after_release(clean_env):
+    pool = _pool()
+    account = pool.add(token="wait-token", cookies="wait-cookie", email="wait")
+    held = pool.acquire()
+    assert held is account
+
+    released = threading.Event()
+
+    def releaser():
+        time.sleep(0.05)
+        pool.release(held)
+        released.set()
+
+    worker = threading.Thread(target=releaser)
+    worker.start()
+    acquired = pool.acquire_wait(timeout=1.0)
+    worker.join(1)
+    assert released.is_set()
+    assert acquired is account
+    pool.release(acquired)
+
+
+def test_acquire_wait_honors_cancel(clean_env):
+    pool = _pool()
+    account = pool.add(token="cancel-token", cookies="cancel-cookie", email="cancel")
+    held = pool.acquire()
+    assert held is account
+    cancel = threading.Event()
+
+    def cancel_soon():
+        time.sleep(0.05)
+        cancel.set()
+
+    threading.Thread(target=cancel_soon).start()
+    started = time.time()
+    assert pool.acquire_wait(timeout=2.0, cancel_event=cancel) is None
+    assert time.time() - started < 0.5
+    assert account.state == "busy"
+    pool.release(held)
+
+
+def test_acquire_wait_returns_immediately_when_empty_or_error(clean_env):
+    pool = _pool()
+    started = time.time()
+    assert pool.acquire_wait(timeout=1.0) is None
+    assert time.time() - started < 0.3
+
+    account = pool.add(token="err-token", cookies="err-cookie", email="err")
+    account.state = "error"
+    started = time.time()
+    assert pool.acquire_wait(timeout=1.0) is None
+    assert time.time() - started < 0.3

@@ -8,9 +8,10 @@ if TYPE_CHECKING:
 
 
 class ResponseError(ImageError):
-    def __init__(self, message, status=400, code='invalid_request_error', param=None):
+    def __init__(self, message, status=400, code='invalid_request_error', param=None, headers=None):
         super().__init__(message, status)
         self.code, self.param = code, param
+        self.headers = dict(headers or {})
 
     def payload(self):
         return {'error': {'message': str(self), 'type': 'invalid_request_error' if self.status < 500 else 'server_error',
@@ -44,7 +45,8 @@ def classify_error(error: Exception) -> ResponseError:
     if isinstance(error, ResponseError): return error
     if isinstance(error, ValidationError): return validation_error(error)
     if isinstance(error, RateLimitError):
-        return ResponseError('Upstream rate limited the request', 429, 'rate_limit_exceeded')
+        return ResponseError('Upstream rate limited the request', 429, 'rate_limit_exceeded',
+                             headers={'Retry-After': '5'})
     if isinstance(error, ImageError):
         return ResponseError('Image input or processing failed', error.status, 'image_parse_error', 'input')
     if isinstance(error, HTTPException):
@@ -52,5 +54,8 @@ def classify_error(error: Exception) -> ResponseError:
             403: ('permission_denied', 'Access denied'), 429: ('rate_limit_exceeded', 'Request rate limited'),
             503: ('service_unavailable', 'Service unavailable')}.get(error.status_code,
                 ('invalid_request_error', 'Request rejected'))
-        return ResponseError(message, error.status_code, code)
+        headers = dict(getattr(error, 'headers', None) or {})
+        if error.status_code in (429, 503) and 'Retry-After' not in headers:
+            headers['Retry-After'] = '5'
+        return ResponseError(message, error.status_code, code, headers=headers)
     return ResponseError('Upstream request failed', 502, 'server_error')
